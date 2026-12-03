@@ -115,6 +115,50 @@ final class Prefs {
         sp.edit().putStringSet("approved", s).apply();
     }
 
+    // ------------------------------------------------------------ declined look-alikes
+
+    /** How long a declined network stays declined (switching access on clears it at once). */
+    private static final long DECLINE_MS = 30L * 24 * 3600 * 1000;
+
+    /** Network signatures where Wireless debugging ran: the user's own access points. */
+    boolean trusted(String sig) { return sig != null && sp.getStringSet("trusted", new HashSet<>()).contains(sig); }
+
+    void trust(String sig) {
+        if (sig == null || trusted(sig)) return;
+        Set<String> s = new HashSet<>(sp.getStringSet("trusted", new HashSet<>()));
+        s.add(sig);
+        sp.edit().putStringSet("trusted", s).apply();
+    }
+
+    /** True if the user declined Android's prompt on this look-alike network (in the last 30 days). */
+    boolean declined(String sig, long now) {
+        if (sig == null) return false;
+        for (String e : sp.getStringSet("declined", new HashSet<>())) {
+            int bar = e.indexOf('|');
+            if (bar > 0 && e.substring(0, bar).equals(sig)) {
+                try { return now - Long.parseLong(e.substring(bar + 1)) < DECLINE_MS; } catch (NumberFormatException x) { return false; }
+            }
+        }
+        return false;
+    }
+
+    void decline(String sig, long now) {
+        if (sig == null) return;
+        Set<String> s = new HashSet<>();
+        for (String e : sp.getStringSet("declined", new HashSet<>())) if (!e.startsWith(sig + "|")) s.add(e);
+        s.add(sig + "|" + now);
+        sp.edit().putStringSet("declined", s).apply();
+    }
+
+    void undecline(String sig) {
+        if (sig == null) return;
+        Set<String> s = new HashSet<>();
+        for (String e : sp.getStringSet("declined", new HashSet<>())) if (!e.startsWith(sig + "|")) s.add(e);
+        sp.edit().putStringSet("declined", s).apply();
+    }
+
+    void clearDeclined() { sp.edit().remove("declined").apply(); }
+
     void forget(String entry) {
         Set<String> s = approved();
         s.remove(entry);

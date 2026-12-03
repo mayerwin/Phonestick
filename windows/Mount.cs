@@ -69,7 +69,10 @@ namespace Phonestick
                 .FirstOrDefault(d => Regex.IsMatch(d, @"^/storage/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$"));
         }
 
-        /// <summary>Copies the file server for this phone's CPU to the phone (about 3 MB, once per server version).</summary>
+        /// <summary>
+        /// Copies the file server for this phone's CPU to the phone (about 3 MB, once per server
+        /// version), into an emptied folder: whatever an earlier version left there goes.
+        /// </summary>
         private static void InstallServer(Phone p, string abi, Action<string> log)
         {
             string arch = abi.StartsWith("arm64") ? "arm64" : abi.StartsWith("armeabi") ? "arm"
@@ -87,7 +90,9 @@ namespace Phonestick
             }
             try
             {
-                // Under a temporary name, then moved: a running server is never half replaced.
+                var clean = p.Shell("rm -rf " + AppInfo.PhoneDir + " && mkdir -p " + AppInfo.PhoneDir + " && echo emptied", 30000);
+                if (!clean.Out.Contains("emptied")) throw new PhoneLostError("Could not prepare the phone's folder:\n" + clean.All.Trim());
+                // Under a temporary name, then moved: never a half-copied server under the real name.
                 var push = Phone.Adb("-s " + Tools.Q(p.Serial) + " push " + Tools.Q(tmp) + " " + ServerFile + ".new", 120000);
                 if (!push.Ok) throw new PhoneLostError("Copying the file server to the phone failed:\n" + push.All.Trim());
                 var w = p.Shell("chmod 755 " + ServerFile + ".new && mv -f " + ServerFile + ".new " + ServerFile +
@@ -250,7 +255,8 @@ namespace Phonestick
 
         private static Vol StartSshfs(Phone p, string drive, string volname, string folder)
         {
-            var bridge = new SftpBridge(p.Serial, "exec " + ServerFile + " '" + folder.Replace("'", "'\\''") + "'");
+            var quoted = "'" + folder.Replace("'", "'\\''") + "'";
+            var bridge = new SftpBridge(p.Serial, "exec " + ServerFile + " " + quoted, "exec " + ServerFile + " watch " + quoted, drive);
             var args = string.Join(" ", new[]
             {
                 "127.0.0.1:", drive, "-f",
@@ -259,9 +265,10 @@ namespace Phonestick
                 // Explorer's copy ends, the file is on the phone (Windows does not wait for the
                 // close to reach sshfs), and a cut and paste removes the original only then.
                 "-o", "sshfs_sync",
-                // Folder listings are kept 30 s: browsing back and forth never waits for the
-                // phone to list a big folder again, and new photos show up after that (F5).
-                "-o", "dcache_timeout=30",
+                // Folder listings are kept by the bridge instead (SftpFolders), which the phone
+                // tells about changes: browsing never waits for a big folder to be listed again,
+                // and a new photo shows up in Explorer at once.
+                "-o", "dir_cache=no",
                 // Files belong to the user, with full rights (the phone has no Windows owners).
                 "-o", "idmap=user,uid=-1,gid=-1,umask=000,create_umask=000",
                 "-o", "rellinks,dothidden",

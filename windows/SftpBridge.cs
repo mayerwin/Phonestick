@@ -24,6 +24,8 @@ namespace Phonestick
     {
         private readonly TcpListener _listener;
         private readonly string _serial, _command;
+        private readonly SftpFolders _folders = new SftpFolders();
+        private readonly FolderWatch _watch;
         private volatile bool _closed;
 
         /// <summary>The loopback port to give sshfs.</summary>
@@ -36,10 +38,21 @@ namespace Phonestick
         /// <summary>Bytes relayed both ways so far (for the idle check).</summary>
         public long Bytes => Interlocked.Read(ref _bytes);
 
-        public SftpBridge(string serial, string command)
+        /// <param name="command">Runs the file server on the phone.</param>
+        /// <param name="watchCommand">Runs its folder watch (see SftpFolders).</param>
+        /// <param name="drive">The drive letter, to tell Explorer which folder changed.</param>
+        public SftpBridge(string serial, string command, string watchCommand, string drive)
         {
             _serial = serial;
             _command = command;
+            _watch = new FolderWatch(serial, watchCommand, dir =>
+            {
+                _folders.ChangedOnPhone(dir);
+                var utf8 = Encoding.UTF8.GetString(Encoding.GetEncoding(28591).GetBytes(dir));
+                ShellNotify.FolderChanged(drive + "\\" + utf8.Replace('/', '\\'));
+            });
+            _folders.Watch = (dir, on) => _watch.Set(dir, on);
+            _folders.Watching = () => _watch.Running;
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -68,7 +81,7 @@ namespace Phonestick
                 {
                     using (c)
                     {
-                        try { new SftpRelay(c.GetStream(), n => Interlocked.Add(ref _bytes, n)).Run(_serial, _command); }
+                        try { new SftpRelay(c.GetStream(), n => Interlocked.Add(ref _bytes, n), _folders).Run(_serial, _command); }
                         catch (Exception ex) { Log.Write("sftp relay: " + ex.Message); }
                     }
                 }) { IsBackground = true, Name = "sftp relay" }.Start();
@@ -79,6 +92,7 @@ namespace Phonestick
         {
             _closed = true;
             try { _listener.Stop(); } catch { }
+            _watch.Dispose();
         }
 
         // ------------------------------------------------------------ who connected
@@ -134,7 +148,7 @@ namespace Phonestick
     internal sealed class SftpRelay
     {
         private const byte FxpOpen = 3, FxpClose = 4, FxpRead = 5, FxpLstat = 7, FxpFstat = 8, FxpOpendir = 11,
-            FxpReaddir = 12, FxpRealpath = 16, FxpStat = 17, FxpReadlink = 19, FxpStatus = 101, FxpHandle = 102, FxpData = 103;
+            FxpReaddir = 12, FxpRealpath = 16, FxpStat = 17, FxpReadlink = 19, FxpExtended = 200, FxpStatus = 101, FxpHandle = 102, FxpData = 103;
         /// <summary>How long a file closed by sshfs stays open on the phone, ready to be opened again.</summary>
         private const int KeepOpenMs = 5000;
         private const int MaxKeptOpen = 64;
@@ -146,6 +160,7 @@ namespace Phonestick
 
         private readonly Stream _client;
         private readonly Action<int> _moved;
+        private readonly SftpFolders _folders;
         private readonly object _gate = new object(), _toClient = new object(), _toPhone = new object();
         private NetworkStream _net;
 
@@ -174,15 +189,33 @@ namespace Phonestick
         private readonly Dictionary<string, string> _readOnly = new Dictionary<string, string>();
         /// <summary>Files sshfs closed, still open on the phone: path, (handle, when closed).</summary>
         private readonly Dictionary<string, (string handle, int at)> _kept = new Dictionary<string, (string, int)>();
+
+        /// <summary>
+        /// A file sshfs opened for reading that the phone has not opened yet. Windows often opens
+        /// files only to look at their details, which the listing already has: such an open is
+        /// answered at once with a handle of ours, and the phone opens the file only if it is read.
+        /// </summary>
+        private sealed class Lazy
+        {
+            public string Path, Real;
+            public byte[] Open, Failed;
+            public bool Opening, Closed;
+            public List<byte[]> Queue = new List<byte[]>();
+        }
+        private readonly Dictionary<string, Lazy> _lazy = new Dictionary<string, Lazy>();       // our handle -> file
+        private readonly Dictionary<uint, Lazy> _lazyOpening = new Dictionary<uint, Lazy>();    // our OPEN id -> file
+        private int _nextLazy;
+        private const string LazyPrefix = "\u0001F";
         private volatile bool _ended;
         private uint _nextId = 0x80000000;
         private long _cached;
         private volatile bool _raw;
 
-        public SftpRelay(Stream client, Action<int> moved)
+        public SftpRelay(Stream client, Action<int> moved, SftpFolders folders)
         {
             _client = client;
             _moved = moved;
+            _folders = folders;
         }
 
         public void Run(string serial, string command)
@@ -240,7 +273,13 @@ namespace Phonestick
 
         private void FromClient(byte[] p)
         {
+            if (_folders.FromClient(p, SendToClient)) return; // a listing or a file's details, from the kept listing
             byte type = p[4];
+            if ((type == FxpRead || type == FxpFstat || type == FxpClose) && p.Length >= 13)
+            {
+                var h = Str(p, 9);
+                if (h.StartsWith(LazyPrefix)) { FromClientLazy(h, p, type); return; }
+            }
             if (type == FxpRead && p.Length >= 4 + 1 + 4 + 4)
             {
                 int hlen = BE32(p, 9);
@@ -266,6 +305,11 @@ namespace Phonestick
                         _kept.Remove(path);
                         _readOnly[k.handle] = path;
                         reuse = k.handle;
+                    }
+                    else if (_changing.Count == 0 && _folders.FileAttrs(path) != null)
+                    {
+                        reuse = LazyPrefix + (++_nextLazy);
+                        _lazy[reuse] = new Lazy { Path = path, Open = p };
                     }
                     else _opening[id] = path;
                 }
@@ -297,19 +341,149 @@ namespace Phonestick
                 }
             }
             else if (!(type == FxpLstat || type == FxpFstat || type == FxpOpendir || type == FxpReaddir || type == FxpRealpath
-                       || type == FxpStat || type == FxpReadlink || type == 1 /* init */ || (type == FxpOpen && ReadOnlyOpen(p))))
+                       || type == FxpStat || type == FxpReadlink || type == 1 /* init */ || (type == FxpOpen && ReadOnlyOpen(p))
+                       || (type == FxpExtended && ReadOnlyExtension(p))))
             {
                 // Anything that may change a file: nothing read ahead is used after it.
                 lock (_gate)
                 {
                     if (p.Length >= 9) _changing.Add((uint)BE32(p, 5));
                     foreach (var f in _files.Values) Drop(f);
+                    _folders.ChangedFromPc();
                     // Files kept open could be the ones changing: closed for real first.
                     foreach (var k in _kept.Values) { _files.Remove(k.handle); SendToPhone(CloseRequest(NewId(), k.handle)); }
                     _kept.Clear();
                 }
             }
             SendToPhone(p, 0, p.Length);
+        }
+
+        /// <summary>A request on a handle of ours (Lazy): answered here, or passed on once the phone opened the file.</summary>
+        private void FromClientLazy(string h, byte[] p, byte type)
+        {
+            uint id = (uint)BE32(p, 5);
+            Lazy z;
+            lock (_gate) _lazy.TryGetValue(h, out z);
+            if (z == null) { SendToClient(StatusAnswer(id, 4)); return; } // not ours (any more): failure
+            if (type == FxpFstat)
+            {
+                var attrs = _folders.FileAttrs(z.Path);
+                if (attrs != null) { SendToClient(SftpFolders.AttrsReplyFor(id, attrs)); return; }
+            }
+            if (type == FxpClose)
+            {
+                string real;
+                lock (_gate)
+                {
+                    _lazy.Remove(h);
+                    real = z.Real;
+                    if (real == null) z.Closed = true; // an open on its way is closed when it arrives
+                }
+                if (real == null) SendToClient(OkAnswer(id));
+                else FromClient(WithHandle(p, real));
+                return;
+            }
+            byte[] send = null;
+            string ready = null;
+            lock (_gate)
+            {
+                if (z.Failed != null) { SendToClient(WithId(z.Failed, (int)id)); return; }
+                if (z.Real != null) ready = z.Real;
+                else
+                {
+                    z.Queue.Add(p);
+                    if (!z.Opening)
+                    {
+                        z.Opening = true;
+                        var oid = NewId();
+                        _lazyOpening[oid] = z;
+                        send = (byte[])z.Open.Clone();
+                        PutBE32(send, 5, (int)oid);
+                    }
+                }
+            }
+            if (send != null) SendToPhone(send);
+            if (ready != null) FromClient(WithHandle(p, ready));
+        }
+
+        /// <summary>The phone opened (or failed to open) a file for a handle of ours: what waited for it goes on.</summary>
+        private void Opened(Lazy z, byte[] buf, int pos, int n)
+        {
+            byte type = buf[pos + 4];
+            List<byte[]> queue;
+            bool closed;
+            lock (_gate)
+            {
+                queue = z.Queue;
+                z.Queue = new List<byte[]>();
+                closed = z.Closed;
+                if (type == FxpHandle)
+                {
+                    z.Real = Str(buf, pos + 9, n - 9);
+                    _readOnly[z.Real] = z.Path;
+                }
+                else
+                {
+                    z.Failed = new byte[n];
+                    Buffer.BlockCopy(buf, pos, z.Failed, 0, n);
+                }
+            }
+            if (type != FxpHandle)
+            {
+                foreach (var q in queue) SendToClient(WithId(z.Failed, BE32(q, 5)));
+                return;
+            }
+            foreach (var q in queue) FromClient(WithHandle(q, z.Real));
+            if (closed) CloseOurs(z.Real);
+        }
+
+        /// <summary>Closes a handle sshfs no longer holds (kept open a while, like a close from sshfs).</summary>
+        private void CloseOurs(string real)
+        {
+            lock (_gate)
+            {
+                if (_readOnly.TryGetValue(real, out var path))
+                {
+                    _readOnly.Remove(real);
+                    if (_changing.Count == 0 && !_kept.ContainsKey(path) && _kept.Count < MaxKeptOpen)
+                    {
+                        _kept[path] = (real, Environment.TickCount);
+                        return;
+                    }
+                }
+                if (_files.TryGetValue(real, out var f)) { Drop(f); _files.Remove(real); }
+                SendToPhone(CloseRequest(NewId(), real));
+            }
+        }
+
+        /// <summary>The same request on another handle: type, id, handle, then the rest unchanged.</summary>
+        private static byte[] WithHandle(byte[] p, string handle)
+        {
+            int oldLen = BE32(p, 9);
+            var h = Encoding.GetEncoding(28591).GetBytes(handle);
+            int rest = p.Length - (13 + oldLen);
+            var q = new byte[13 + h.Length + rest];
+            PutBE32(q, 0, q.Length - 4);
+            q[4] = p[4];
+            Buffer.BlockCopy(p, 5, q, 5, 4);
+            PutBE32(q, 9, h.Length);
+            Buffer.BlockCopy(h, 0, q, 13, h.Length);
+            Buffer.BlockCopy(p, 13 + oldLen, q, 13 + h.Length, rest);
+            return q;
+        }
+
+        private static byte[] StatusAnswer(uint id, int code)
+        {
+            var p = OkAnswer(id);
+            PutBE32(p, 9, code);
+            return p;
+        }
+
+        /// <summary>An extension request that only asks (free space, asked often by Windows).</summary>
+        private static bool ReadOnlyExtension(byte[] p)
+        {
+            var name = Str(p, 9);
+            return name == "statvfs@openssh.com" || name == "fstatvfs@openssh.com" || name == "limits@openssh.com";
         }
 
         /// <summary>An OPEN that cannot change the file (no write, append, create or truncate flag).</summary>
@@ -420,11 +594,22 @@ namespace Phonestick
 
         private void FromPhone(byte[] buf, int pos, int n)
         {
+            _folders.FromPhone(buf, pos, n);
             byte type = buf[pos + 4];
             if (n >= 9 && type != 2 /* version */)
             {
                 uint rid = (uint)BE32(buf, pos + 5);
                 lock (_gate) if (_changing.Remove(rid)) foreach (var f in _files.Values) Drop(f);
+            }
+            if ((type == FxpHandle || type == FxpStatus) && n >= 9)
+            {
+                Lazy z;
+                lock (_gate)
+                {
+                    uint oid = (uint)BE32(buf, pos + 5);
+                    if (_lazyOpening.TryGetValue(oid, out z)) _lazyOpening.Remove(oid);
+                }
+                if (z != null) { Opened(z, buf, pos, n); return; }
             }
             if ((type == FxpData || type == FxpStatus) && n >= 9)
             {

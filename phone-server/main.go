@@ -1,39 +1,60 @@
 // psftp: the file server Phonestick runs on the phone, through adb, while a drive is mounted.
 //
 // It speaks SFTP on stdin and stdout and serves the real files of one folder (the phone's
-// shared storage, or its SD card) with the adb shell's rights. Reads, writes at any offset,
-// renames and deletes go straight to the files, so the drive behaves like a USB stick: apps
-// can edit in place, and a write is on the phone when it is acknowledged.
+// shared storage, or its SD card) with the adb shell's rights. It opens no port.
 //
-// It opens no port and keeps no state: it ends when the PC closes the connection.
+// Writes never leave a damaged file behind (see files.go): a file being written goes to a
+// hidden temporary file next to it, which replaces the real one only once complete.
+//
+// "psftp watch FOLDER" instead reports changes in the folders named on its stdin (see
+// watch.go), so the PC can show new photos at once.
 package main
 
 import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/pkg/sftp"
 )
 
 func main() {
 	log.SetFlags(0)
+	if len(os.Args) == 3 && os.Args[1] == "watch" {
+		watch(os.Args[2], os.Stdin, os.Stdout)
+		return
+	}
 	if len(os.Args) != 2 {
-		log.Fatal("usage: psftp FOLDER")
+		log.Fatal("usage: psftp FOLDER | psftp watch FOLDER")
 	}
 	root := os.Args[1]
 	if err := os.Chdir(root); err != nil {
 		log.Fatal(err)
 	}
+	fs := newFiles(root)
+	fs.recover()
+
+	// The PC went away (adb closes the shell: hangup) or asked us to stop: finish what can be
+	// finished, drop the rest, then leave.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGPIPE)
+	go func() {
+		<-sig
+		fs.shutdown()
+		os.Exit(0)
+	}()
+
 	stdio := struct {
 		io.Reader
 		io.WriteCloser
 	}{os.Stdin, os.Stdout}
-	server, err := sftp.NewServer(stdio, sftp.WithServerWorkingDirectory(root))
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err := server.Serve(); err != nil && err != io.EOF {
+	server := sftp.NewRequestServer(stdio, sftp.Handlers{FileGet: fs, FilePut: fs, FileCmd: fs, FileList: fs},
+		sftp.WithStartDirectory(root))
+	err := server.Serve()
+	fs.shutdown()
+	if err != nil && err != io.EOF {
 		log.Fatal(err)
 	}
 }

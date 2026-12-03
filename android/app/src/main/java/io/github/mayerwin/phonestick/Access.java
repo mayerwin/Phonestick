@@ -103,6 +103,7 @@ final class Access {
         p.armed(true);
         p.lockdownActive(true);
         p.attempt(0, 0, 0);
+        p.clearDeclined(); // switching on by hand: ask again everywhere
         p.nudge(0, 0);
         p.lastWriteAt(0);
         Network n = Net.currentWifi(c);
@@ -214,6 +215,7 @@ final class Access {
         if (n == null || !p.isApproved(Net.fingerprints(c, n))) return;
         long h = n.getNetworkHandle();
         long now = System.currentTimeMillis();
+        if (p.declined(Net.signature(c, n), now)) return; // a look-alike the user said no to
         long gap = fresh ? NUDGE_GAP_MS : currentGap(p, h, now);
         long since = now - p.lastWriteAt();
         if (since >= 0 && since < gap) return;
@@ -275,10 +277,14 @@ final class Access {
         long h = n.getNetworkHandle();
         long now = System.currentTimeMillis(); // wall clock: survives reboots
         boolean readable = Adb.readable(c);
+        String sig = Net.signature(c, n);
         if (readable && Adb.get(c, Adb.WIFI) == 1) {
             // Already on: nothing to write, so no echo. After a refusal this is the user
             // accepting Android's prompt after all: later switch-offs are answered again.
             if (gaveUp(p, h, now)) p.attempt(0, 0, 0);
+            // Android trusts this access point: the user's own network, never a look-alike.
+            p.undecline(sig);
+            p.trust(sig);
             if (!fromSettingChange && !recheck) p.log(why + ": wireless debugging already on");
             return;
         }
@@ -292,8 +298,20 @@ final class Access {
             // switched off and on.
             if (!gaveUp(p, h, now)) {
                 p.attempt(h, now, MAX_ATTEMPTS + 1);
-                p.log("Android asks whether to allow Wireless debugging on this access point: waiting for the answer");
+                if (!p.trusted(sig)) {
+                    // Never used here before: probably another network with the same address
+                    // plan as an approved one (a hotel's 192.168.1.x, say). Not asked again on
+                    // it, through all its access points and reconnects, unless the user says
+                    // yes to Android's prompt now or switches access off and on.
+                    p.decline(sig, now);
+                    p.log("Android asks whether to allow Wireless debugging on a network not used before (" + Net.label(c, n)
+                            + "): not asked again there unless you allow it now or switch access off and on");
+                } else p.log("Android asks whether to allow Wireless debugging on this access point: waiting for the answer");
             }
+            return;
+        }
+        if (p.declined(sig, now)) {
+            if (!fromSettingChange && !recheck) p.log(why + ": skipped, Android's prompt was not accepted on this network");
             return;
         }
         if (!readable && fromSettingChange && since >= 0 && since < quiet) {

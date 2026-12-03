@@ -10,6 +10,7 @@ import android.net.NetworkRequest;
 import android.net.RouteInfo;
 
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -105,6 +106,29 @@ final class Net {
     private static String fingerprint(List<String> parts) {
         List<String> p = new ArrayList<>();
         for (String s : parts) if (s.startsWith("gw ") || s.startsWith("net ")) p.add(s);
+        return hash(p);
+    }
+
+    /**
+     * A finer id than the fingerprint: also the DNS servers and domain, the DHCP server and
+     * the IPv6 router. Two networks that share an address plan (many routers hand out
+     * 192.168.1.x) usually differ here. It can also change at home (mesh units, IPv6 coming
+     * up late), so it never decides whether a network is approved: it only tells which look-alike
+     * of an approved network the user declined (see Access).
+     */
+    static String signature(Context c, Network n) {
+        if (n == null) return null;
+        LinkProperties lp = c.getSystemService(ConnectivityManager.class).getLinkProperties(n);
+        List<String> p = parts(lp);
+        if (lp != null) {
+            for (RouteInfo r : lp.getRoutes()) {
+                InetAddress gw = r.getGateway();
+                if (r.isDefaultRoute() && gw instanceof Inet6Address) p.add("gw6 " + gw.getHostAddress());
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30 && lp.getDhcpServerAddress() != null)
+                p.add("dhcp " + lp.getDhcpServerAddress().getHostAddress());
+        }
+        Collections.sort(p);
         return hash(p);
     }
 

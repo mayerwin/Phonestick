@@ -128,7 +128,8 @@ namespace Phonestick
             var quit = new ToolStripMenuItem("Quit " + AppInfo.Name, null, (s, e) => ExitApp()) { Padding = new Padding(6, 5, 6, 5) };
             _updateItem = new ToolStripMenuItem("Update", null, (s, e) => { if (_update != null) InstallUpdate(_update); })
             { Padding = new Padding(6, 5, 6, 5), Visible = false, Font = Theme.UiFont(9.5f, FontStyle.Bold) };
-            m.Items.AddRange(new ToolStripItem[] { _open, _screen, _disconnect, new ToolStripSeparator(), _updateItem, settings, quit });
+            var version = new ToolStripMenuItem(AppInfo.Name + " " + Updater.CurrentText) { Enabled = false, Padding = new Padding(6, 5, 6, 5) };
+            m.Items.AddRange(new ToolStripItem[] { _open, _screen, _disconnect, new ToolStripSeparator(), _updateItem, settings, quit, new ToolStripSeparator(), version });
             return m;
         }
 
@@ -185,7 +186,7 @@ namespace Phonestick
         private FlyoutState BuildState()
         {
             bool setUp = !string.IsNullOrEmpty(_cfg.PhoneSerial);
-            if (Demo || DemoIdle) return new FlyoutState { SetUp = true, Mounted = Demo, Drive = "P:", Phone = "Pixel", IdleMinutes = 60, Autostart = true, UpdateText = "v" + Updater.CurrentText };
+            if (Demo || DemoIdle) return new FlyoutState { SetUp = true, Mounted = Demo, Drive = "P:", Phone = "Pixel", IdleMinutes = 60, Autostart = true, UpdateRow = "Check for updates", UpdateText = "v" + Updater.CurrentText };
             return new FlyoutState
             {
                 SetUp = setUp,
@@ -198,6 +199,7 @@ namespace Phonestick
                 IdleMinutes = _cfg.IdleMinutes,
                 Autostart = IsAutostart(),
                 CheckUpdates = _cfg.CheckUpdates,
+                UpdateRow = UpdateRow(),
                 UpdateText = UpdateText(),
                 UpdateAvailable = _update?.VersionText,
             };
@@ -276,10 +278,15 @@ namespace Phonestick
         private bool _updateChecking;
         private string _updateNote;
 
+        /// <summary>The installed version, always shown (and the new one when there is one).</summary>
         private string UpdateText() =>
-            _updateChecking ? "Checking..."
-            : _update != null ? "v" + _update.VersionText
-            : _updateNote ?? "v" + Updater.CurrentText;
+            "v" + Updater.CurrentText + (_update != null ? " → v" + _update.VersionText : "");
+
+        /// <summary>The update row's label: what clicking it does, or the last check's result.</summary>
+        private string UpdateRow() =>
+            _updateChecking ? "Checking for updates..."
+            : _update != null ? "Install update"
+            : _updateNote ?? "Check for updates";
 
         /// <summary>Checks GitHub when the last check is older than the interval. Called at start and
         /// when the panel opens, so a tray app left running for weeks still checks, with no timer.</summary>
@@ -311,7 +318,7 @@ namespace Phonestick
                     if (error != null)
                     {
                         Log.Write("update check failed: " + error);
-                        _updateNote = manual ? "Could not check" : null;
+                        _updateNote = manual ? "Could not check for updates" : null;
                     }
                     else if (info == null) _updateNote = manual ? "Up to date" : null;
                     else

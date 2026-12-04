@@ -222,6 +222,11 @@ public class MainActivity extends Activity {
         name.setTypeface(brand);
         name.setPadding(dp(10), 0, 0, 0);
         top.addView(name);
+        String ver = "";
+        try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { }
+        TextView version = text("v" + ver, 13, dim, false);
+        version.setPadding(dp(8), dp(6), 0, 0);
+        top.addView(version);
         h.addView(top);
         TextView sub = text(getString(R.string.tagline_short), 13.5f, dim, false);
         sub.setPadding(dp(2), dp(6), 0, 0);

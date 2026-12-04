@@ -21,7 +21,9 @@ namespace Phonestick
         public int IdleMinutes = 60;
         public bool Autostart;
         public bool CheckUpdates = true;
-        /// <summary>Right-hand text of the "Check for updates" row: version, "Checking...", "Up to date"...</summary>
+        /// <summary>Label of the update row: "Check for updates", "Up to date"...</summary>
+        public string UpdateRow = "Check for updates";
+        /// <summary>Right-hand text of the update row: the installed version ("v0.4.1", "v0.4.1 → v0.4.2").</summary>
         public string UpdateText = "";
         /// <summary>A newer version ready to install ("0.3.2"), or null.</summary>
         public string UpdateAvailable;
@@ -227,7 +229,7 @@ namespace Phonestick
             }
             Row("Set up a phone", Glyphs.Smartphone, () => { Close(); _host.Setup(); });
             Row("Pair with a Wi-Fi code", Glyphs.Wifi, () => { Close(); _host.Pair(); });
-            Row(_s.UpdateAvailable != null ? "Install update" : "Check for updates", Glyphs.Download, () => _host.CheckUpdatesNow(), _s.UpdateText);
+            Row(_s.UpdateRow, Glyphs.Download, () => _host.CheckUpdatesNow(), _s.UpdateText);
             Row("Help and source code", Glyphs.FileText, () => { Close(); _host.Help(); });
             Row("Quit " + AppInfo.Name, Glyphs.Power, () => { Close(); _host.Quit(); });
             _card2Bottom = ry + 6;

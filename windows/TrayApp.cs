@@ -380,11 +380,15 @@ namespace Phonestick
 
         private void OpenPhone()
         {
-            if (_mount.IsMounted) { Explore(_mount.Drive); return; }
+            // After the link drops, the drive goes at once but sshfs takes a few seconds to end:
+            // an open then connects again rather than showing a drive that is gone.
+            bool ending = _mount.IsMounted && !Directory.Exists(_mount.Drive + "\\");
+            if (_mount.IsMounted && !ending) { Explore(_mount.Drive); return; }
             if (string.IsNullOrEmpty(_cfg.PhoneSerial)) { SetupForm.ShowSetup(this, _cfg); return; }
             Run("Connecting to your phone", log =>
             {
                 var sw = Stopwatch.StartNew();
+                if (ending) { Log.Write("drive gone while sshfs was ending: connecting again"); _mount.Stop(); }
                 Helpers.Ensure(log);
                 StopIfCancelled();
                 Phone p;

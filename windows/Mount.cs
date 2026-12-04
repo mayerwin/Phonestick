@@ -29,7 +29,8 @@ namespace Phonestick
         public string Drive { get; private set; }
         public bool IsMounted { get { var m = _main; return m != null && m.Alive; } }
         /// <summary>The phone's drive ended (disconnect, or the link to the phone was lost).</summary>
-        public event Action Ended;
+        /// <summary>The drive is gone. True when it ended by itself (the link dropped), not by Stop.</summary>
+        public event Action<bool> Ended;
         /// <summary>The SD card's drive came or went on its own.</summary>
         public event Action SdChanged;
 
@@ -165,12 +166,13 @@ namespace Phonestick
                     // Not the mount of a later connect (this handler can run late).
                     var now = _main;
                     if (now != null && now != main) return;
+                    bool unexpected = now == main; // Stop clears _main first
                     main.Bridge.Dispose();
                     // The phone link is gone: the SD card drive goes with it.
                     var other = _sd;
                     if (other != null) { _sd = null; StopVol(other); ShellNotify.DriveRemoved(other.Drive); }
                     ShellNotify.DriveRemoved(drive);
-                    Ended?.Invoke();
+                    Ended?.Invoke(unexpected);
                 };
                 _main = main;
                 Phone = p;

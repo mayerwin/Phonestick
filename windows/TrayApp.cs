@@ -35,6 +35,12 @@ namespace Phonestick
         private readonly Config _cfg = Config.Load();
         private readonly Mount _mount = new Mount();
         private readonly System.Windows.Forms.Timer _idleTimer = new System.Windows.Forms.Timer { Interval = 60000 };
+        /// <summary>Brings the drive back after the link dropped by itself (see TryReconnect).</summary>
+        private readonly System.Windows.Forms.Timer _reconnectTimer = new System.Windows.Forms.Timer();
+        private DateTime _reconnectUntil;
+        /// <summary>How long a dropped drive is brought back by itself: roaming to another access
+        /// point takes seconds, an "Allow on this network?" prompt on the phone can take longer.</summary>
+        private static readonly TimeSpan ReconnectFor = TimeSpan.FromMinutes(15);
 
         private volatile Process _scrcpy;
         private volatile bool _busy;
@@ -58,7 +64,8 @@ namespace Phonestick
             _tray.ContextMenuStrip = BuildMenu();
             _tray.ContextMenuStrip.Opening += (s, e) => RefreshMenu();
             _tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ToggleFlyout(); };
-            _mount.Ended += () => _ui.Post(_ => OnMountEnded(), null);
+            _mount.Ended += unexpected => _ui.Post(_ => OnMountEnded(unexpected), null);
+            _reconnectTimer.Tick += (s, e) => TryReconnect();
             _mount.SdChanged += () => _ui.Post(_ => RefreshMenu(), null);
             _idleTimer.Tick += (s, e) => CheckIdle();
             _tray.BalloonTipClicked += (s, e) => { var a = _balloonClick; _balloonClick = null; a?.Invoke(); };
@@ -378,14 +385,25 @@ namespace Phonestick
 
         // ------------------------------------------------------------------ actions
 
-        private void OpenPhone()
+        private void OpenPhone() => OpenPhone(false);
+
+        /// <param name="auto">Bringing a dropped drive back by itself: no window, no message, no Explorer.</param>
+        private bool OpenPhone(bool auto)
         {
             // After the link drops, the drive goes at once but sshfs takes a few seconds to end:
             // an open then connects again rather than showing a drive that is gone.
             bool ending = _mount.IsMounted && !Directory.Exists(_mount.Drive + "\\");
-            if (_mount.IsMounted && !ending) { Explore(_mount.Drive); return; }
-            if (string.IsNullOrEmpty(_cfg.PhoneSerial)) { SetupForm.ShowSetup(this, _cfg); return; }
-            Run("Connecting to your phone", log =>
+            if (_mount.IsMounted && !ending) { if (!auto) Explore(_mount.Drive); return true; }
+            if (string.IsNullOrEmpty(_cfg.PhoneSerial)) { if (!auto) SetupForm.ShowSetup(this, _cfg); return false; }
+            if (!auto)
+            {
+                // A connect Phonestick started itself is running: show the drive once it is up.
+                if (_busy && _autoConnecting) { _exploreWhenUp = true; return true; }
+                StopReconnecting(); // the user's own connect: its errors are shown as usual
+            }
+            _exploreWhenUp = false;
+            _autoConnecting = auto;
+            return Run("Connecting to your phone", log =>
             {
                 var sw = Stopwatch.StartNew();
                 if (ending) { Log.Write("drive gone while sshfs was ending: connecting again"); _mount.Stop(); }
@@ -416,13 +434,47 @@ namespace Phonestick
                 {
                     if (!_mount.IsMounted) return; // cancelled or ended meanwhile
                     if (_cfg.IdleMinutes > 0) _idleTimer.Start();
-                    Log.Write("mounted " + _mount.Drive + " in " + mounted + " ms (phone found in " + found + " ms), idle timer "
+                    Log.Write((auto ? "reconnected " : "mounted ") + _mount.Drive + " in " + mounted + " ms (phone found in " + found + " ms), idle timer "
                         + (_idleTimer.Enabled ? "on" : "off"));
-                    Explore(_mount.Drive);
+                    StopReconnecting();
+                    if (!auto || _exploreWhenUp) Explore(_mount.Drive);
+                    _exploreWhenUp = false;
                 }, null);
                 // After the drive is up, not before: an app update is never waited for.
                 Task.Run(() => { if (_mount.IsMounted) p.EnsureAppCurrent(Log.Write); });
-            });
+            }, after: () => _autoConnecting = false, quiet: auto, silent: auto);
+        }
+
+        private bool _autoConnecting, _exploreWhenUp;
+
+        /// <summary>
+        /// The drive dropped by itself (Wi-Fi roaming, the phone leaving and coming back): connect
+        /// again quietly, every few seconds at first, until it is back or ReconnectFor has passed.
+        /// A disconnect, the idle timer, sleep or quitting stop the drive on purpose and do not
+        /// start this; a disconnect or connect by the user ends it.
+        /// </summary>
+        private void StartReconnecting()
+        {
+            if (string.IsNullOrEmpty(_cfg.PhoneSerial)) return;
+            _reconnectUntil = DateTime.UtcNow + ReconnectFor;
+            Log.Write("the drive dropped: connecting again by itself for up to " + (int)ReconnectFor.TotalMinutes + " minutes");
+            _reconnectTimer.Interval = 2000;
+            _reconnectTimer.Start();
+        }
+
+        private void StopReconnecting() => _reconnectTimer.Stop();
+
+        private void TryReconnect()
+        {
+            if (_mount.IsMounted || DateTime.UtcNow > _reconnectUntil)
+            {
+                if (!_mount.IsMounted) Log.Write("the drive did not come back: open it again from the tray");
+                StopReconnecting();
+                return;
+            }
+            _reconnectTimer.Interval = 10000; // after the first try (a find takes up to half a minute itself)
+            if (_busy || ScreenOpen) return; // something else is running: look again later
+            OpenPhone(true);
         }
 
         /// <summary>Ends a connect quietly between its steps once the user clicked Cancel.</summary>
@@ -542,6 +594,7 @@ namespace Phonestick
         /// <summary>Disconnects now, even while a connect is still running (it then stops quietly).</summary>
         private void Disconnect()
         {
+            StopReconnecting();
             if (_busy)
             {
                 // Only a connect can be cancelled: it stops at its next step, and undoes a
@@ -609,16 +662,18 @@ namespace Phonestick
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
-        private void OnMountEnded()
+        private void OnMountEnded(bool unexpected)
         {
-            Log.Write("mount ended");
+            Log.Write("mount ended" + (unexpected ? " by itself" : ""));
             _idleTimer.Stop();
-            Task.Run(() => Phone.StopServerIfUnused());
+            if (unexpected && !_busy) StartReconnecting();
+            else Task.Run(() => Phone.StopServerIfUnused());
             RefreshMenu();
         }
 
         /// <summary>Runs an action off the UI thread, showing errors as messages. False when busy (nothing started).</summary>
-        internal bool Run(string what, Action<Action<string>> action, Action after = null, bool quiet = false)
+        /// <param name="silent">Errors only go to the log (a connect started by Phonestick itself).</param>
+        internal bool Run(string what, Action<Action<string>> action, Action after = null, bool quiet = false, bool silent = false)
         {
             if (_busy) return false;
             _cancelled = false;
@@ -655,7 +710,7 @@ namespace Phonestick
                     try
                     {
                         RefreshMenu();
-                        if (error != null) MessageBox.Show(error, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        if (error != null && !silent) MessageBox.Show(error, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     finally { after?.Invoke(); } // always: for an update, this relaunches or rolls back
                 }, null);

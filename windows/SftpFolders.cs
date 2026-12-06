@@ -35,19 +35,35 @@ namespace Phonestick
             public bool Watched;
         }
 
+        /// <summary>
+        /// A listing being read from the phone. Its pages are asked for ahead, several at once,
+        /// rather than one round trip at a time as sshfs does: over Wi-Fi a round trip can take a
+        /// few hundred milliseconds, and a folder of a thousand photos takes dozens of pages.
+        /// sshfs's own requests for pages are answered from what arrived.
+        /// </summary>
         private sealed class Filling
         {
-            public string Dir;
+            public string Dir, Handle;
             public Listing Listing = new Listing();
             public int Generation;
+            public int Served, Outstanding;
+            public bool Done, Closed;
+            public byte[] End; // the phone's last answer: end of listing, or an error
+            public readonly List<uint> Waiting = new List<uint>(); // sshfs's requests for the next page
         }
+        /// <summary>Pages asked for ahead at a time.</summary>
+        private const int Ahead = 16;
+        private readonly Dictionary<uint, Filling> _ahead = new Dictionary<uint, Filling>(); // our READDIR id -> listing
+        private uint _nextAhead;
+
+        /// <summary>Sends to the phone and to sshfs (set by the relay; called outside the lock).</summary>
+        public Action<byte[]> ToPhone = p => { }, ToClient = p => { };
 
         private readonly object _gate = new object();
         private readonly Dictionary<string, Listing> _folders = new Dictionary<string, Listing>(StringComparer.Ordinal);
         private readonly LinkedList<string> _order = new LinkedList<string>(); // oldest first
         private readonly Dictionary<uint, string> _opening = new Dictionary<uint, string>();     // OPENDIR id -> folder
         private readonly Dictionary<string, Filling> _filling = new Dictionary<string, Filling>(); // real handle -> listing being read
-        private readonly Dictionary<uint, Filling> _reading = new Dictionary<uint, Filling>();    // READDIR id -> listing
         private readonly Dictionary<string, (Listing l, int next)> _replaying = new Dictionary<string, (Listing, int)>(); // our handles
         private int _generation, _nextHandle;
 
@@ -62,7 +78,16 @@ namespace Phonestick
             byte type = p[4];
             if (p.Length < 13) return false;
             uint id = (uint)BE32(p, 5);
-            lock (_gate)
+            var toClient = new List<byte[]>();
+            try
+            {
+                lock (_gate) return Answer(p, type, id, reply, toClient);
+            }
+            finally { foreach (var x in toClient) ToClient(x); }
+        }
+
+        private bool Answer(byte[] p, byte type, uint id, Action<byte[]> reply, List<byte[]> toClient)
+        {
             {
                 switch (type)
                 {
@@ -89,14 +114,19 @@ namespace Phonestick
                             else reply(Status(id, 1)); // end of listing
                             return true;
                         }
-                        if (_filling.TryGetValue(h, out var f)) _reading[id] = f;
+                        if (_filling.TryGetValue(h, out var f))
+                        {
+                            f.Waiting.Add(id);
+                            Serve(f, toClient);
+                            return true;
+                        }
                         return false;
                     }
                     case FxpClose:
                     {
                         var h = Str(p, 9);
                         if (_replaying.Remove(h)) { reply(Status(id, 0)); return true; }
-                        _filling.Remove(h);
+                        if (_filling.TryGetValue(h, out var f)) { f.Closed = true; _filling.Remove(h); }
                         return false;
                     }
                     case FxpStat:
@@ -108,7 +138,15 @@ namespace Phonestick
                         var name = slash < 0 ? path : path.Substring(slash + 1);
                         if (name.Length == 0) return false;
                         var l = Fresh(dir);
-                        if (l == null || !l.Attrs.TryGetValue(name, out var attrs)) return false;
+                        byte[] attrs = null;
+                        if (l == null || !l.Attrs.TryGetValue(name, out attrs))
+                        {
+                            // The listing is still arriving: Windows asks for each entry's details as
+                            // soon as it has the names, and the phone already sent them with the names.
+                            foreach (var f in _filling.Values)
+                                if (f.Dir == dir && f.Generation == _generation && f.Listing.Attrs.TryGetValue(name, out attrs)) break;
+                            if (attrs == null) return false;
+                        }
                         // A listing holds a link's own details: what it points to is the phone's to say.
                         if (type == FxpStat && IsLink(attrs)) return false;
                         reply(AttrsReply(id, attrs));
@@ -139,56 +177,224 @@ namespace Phonestick
 
         public static byte[] AttrsReplyFor(uint id, byte[] attrs) => AttrsReply(id, attrs);
 
-        /// <summary>A reply from the phone, looked at (never held back) to fill listings.</summary>
-        public void FromPhone(byte[] buf, int pos, int n)
+        /// <summary>
+        /// A reply from the phone: looked at to fill listings. True when it answers a page asked
+        /// for ahead (then it is not for sshfs).
+        /// </summary>
+        public bool FromPhone(byte[] buf, int pos, int n)
         {
-            if (n < 9) return;
+            if (n < 9) return false;
             byte type = buf[pos + 4];
             uint id = (uint)BE32(buf, pos + 5);
+            var toPhone = new List<byte[]>();
+            var toClient = new List<byte[]>();
+            bool ours = false;
             lock (_gate)
             {
                 if (type == FxpHandle && _opening.TryGetValue(id, out var dir))
                 {
                     _opening.Remove(id);
-                    _filling[Str(buf, pos + 9)] = new Filling { Dir = dir, Generation = _generation };
+                    var f = new Filling { Dir = dir, Generation = _generation, Handle = Str(buf, pos + 9) };
+                    _filling[f.Handle] = f;
+                    AskMore(f, toPhone); // before sshfs even has the handle
                 }
                 else if (type == FxpStatus && _opening.Remove(id)) { }
-                else if (_reading.TryGetValue(id, out var f))
+                else if (_ahead.TryGetValue(id, out var f))
                 {
-                    _reading.Remove(id);
-                    if (type == FxpName)
+                    ours = true;
+                    _ahead.Remove(id);
+                    f.Outstanding--;
+                    if (!f.Done)
                     {
                         var packet = new byte[n];
                         Buffer.BlockCopy(buf, pos, packet, 0, n);
-                        f.Listing.Packets.Add(packet);
-                        ReadNames(packet, f.Listing.Attrs);
+                        if (type == FxpName)
+                        {
+                            f.Listing.Packets.Add(packet);
+                            ReadNames(packet, f.Listing.Attrs);
+                            AskMore(f, toPhone);
+                        }
+                        else
+                        {
+                            f.Done = true;
+                            f.End = packet;
+                            if (type == FxpStatus && n >= 13 && BE32(buf, pos + 9) == 1 && f.Generation == _generation)
+                                Keep(f.Dir, f.Listing); // complete, and nothing changed meanwhile
+                        }
+                        Serve(f, toClient);
                     }
-                    else if (type == FxpStatus && n >= 13 && BE32(buf, pos + 9) == 1 && f.Generation == _generation)
-                        Keep(f.Dir, f.Listing); // complete, and nothing changed meanwhile
+                    // Pages asked for past the end come back "end of listing": dropped.
                 }
+            }
+            foreach (var x in toPhone) ToPhone(x);
+            foreach (var x in toClient) ToClient(x);
+            return ours;
+        }
+
+        /// <summary>Keeps Ahead pages asked for until the end of the listing. Under _gate.</summary>
+        private void AskMore(Filling f, List<byte[]> toPhone)
+        {
+            if (f.Done || f.Closed) return;
+            var h = Latin1.GetBytes(f.Handle);
+            while (f.Outstanding < Ahead)
+            {
+                uint id = 0xC0000000u | (++_nextAhead & 0x3FFFFFFFu);
+                var p = new byte[13 + h.Length];
+                PutBE32(p, 0, p.Length - 4);
+                p[4] = FxpReaddir;
+                PutBE32(p, 5, (int)id);
+                PutBE32(p, 9, h.Length);
+                Buffer.BlockCopy(h, 0, p, 13, h.Length);
+                _ahead[id] = f;
+                f.Outstanding++;
+                toPhone.Add(p);
             }
         }
 
-        /// <summary>Something may have changed (a write, a rename...): every listing goes.</summary>
-        public void ChangedFromPc()
+        /// <summary>Answers sshfs's requests for pages that have arrived. Under _gate.</summary>
+        private static void Serve(Filling f, List<byte[]> toClient)
+        {
+            while (f.Waiting.Count > 0)
+            {
+                byte[] page;
+                if (f.Served < f.Listing.Packets.Count) page = f.Listing.Packets[f.Served++];
+                else if (f.Done) page = f.End;
+                else return;
+                toClient.Add(WithId(page, f.Waiting[0]));
+                f.Waiting.RemoveAt(0);
+            }
+        }
+
+        /// <summary>
+        /// Something changed from the PC. With the paths it touched, only the folders holding
+        /// them (and, for a folder renamed or removed, its own listings) go; the others stay,
+        /// so a move out of a big folder does not make every folder be read again. Without
+        /// paths (not known), every listing goes.
+        /// </summary>
+        public void ChangedFromPc(IList<string> paths = null)
         {
             lock (_gate)
             {
                 _generation++;
-                foreach (var dir in _folders.Keys) Watch(dir, false);
-                _folders.Clear();
-                _order.Clear();
+                if (paths == null)
+                {
+                    foreach (var dir in _folders.Keys) Watch(dir, false);
+                    _folders.Clear();
+                    _order.Clear();
+                    return;
+                }
+                foreach (var raw in paths)
+                {
+                    var path = Norm(raw);
+                    int slash = path.LastIndexOf('/');
+                    Drop(slash < 0 ? "" : path.Substring(0, slash));
+                    if (path.Length == 0) continue;
+                    Drop(path);
+                    foreach (var d in new List<string>(_folders.Keys))
+                        if (d.StartsWith(path + "/", StringComparison.Ordinal)) Drop(d);
+                }
             }
         }
 
-        /// <summary>The phone reported a change in this folder.</summary>
+        /// <summary>Forgets one folder's listing. Under _gate.</summary>
+        private void Drop(string dir)
+        {
+            if (!_folders.Remove(dir)) return;
+            _order.Remove(dir);
+            Watch(dir, false);
+        }
+
+        /// <summary>
+        /// The phone reported a change in this folder: its listing goes, and Explorer is told
+        /// (Notify). Right after files were deleted there from the PC, this is mostly the echo of
+        /// those deletes, which the listing already shows: then it waits until the deletes have
+        /// stopped for EchoMs, and the folder is read again once, not after every file of a move.
+        /// </summary>
         public void ChangedOnPhone(string dir)
         {
             lock (_gate)
             {
+                if (_ownAt.TryGetValue(dir, out var at) && unchecked(Environment.TickCount - at) < EchoMs)
+                {
+                    _deferred.Add(dir);
+                    return;
+                }
                 _generation++;
                 if (_folders.Remove(dir)) _order.Remove(dir);
             }
+            Notify(dir);
+        }
+
+        /// <summary>Explorer windows showing this folder are told to look again (set by the bridge).</summary>
+        public Action<string> Notify = dir => { };
+        private const int EchoMs = 3000;
+        private readonly Dictionary<string, int> _ownAt = new Dictionary<string, int>(StringComparer.Ordinal); // folder -> last delete from the PC
+        private readonly HashSet<string> _deferred = new HashSet<string>(StringComparer.Ordinal);
+        private Timer _echoTimer;
+
+        /// <summary>A file was deleted from the PC (the phone said OK): taken out of its folder's listing, which stays.</summary>
+        public void RemovedFromPc(string rawPath)
+        {
+            var path = Norm(rawPath);
+            int slash = path.LastIndexOf('/');
+            var dir = slash < 0 ? "" : path.Substring(0, slash);
+            var name = slash < 0 ? path : path.Substring(slash + 1);
+            lock (_gate)
+            {
+                _generation++; // a listing being read now may still have it
+                _ownAt[dir] = Environment.TickCount;
+                if (_echoTimer == null) _echoTimer = new Timer(_ => EchoTick(), null, 500, 500);
+                Drop(path); // in case it was a folder's own listing
+                if (!_folders.TryGetValue(dir, out var l)) return;
+                if (!l.Attrs.Remove(name)) return;
+                for (int i = 0; i < l.Packets.Count; i++) l.Packets[i] = Without(l.Packets[i], name);
+            }
+        }
+
+        private void EchoTick()
+        {
+            var due = new List<string>();
+            lock (_gate)
+            {
+                foreach (var dir in new List<string>(_ownAt.Keys))
+                {
+                    if (unchecked(Environment.TickCount - _ownAt[dir]) < EchoMs) continue;
+                    _ownAt.Remove(dir);
+                    if (!_deferred.Remove(dir)) continue;
+                    _generation++;
+                    if (_folders.Remove(dir)) _order.Remove(dir);
+                    due.Add(dir);
+                }
+            }
+            foreach (var dir in due) Notify(dir);
+        }
+
+        /// <summary>A NAME reply without the entry of that name (the same packet if it has none).</summary>
+        private static byte[] Without(byte[] p, string name)
+        {
+            try
+            {
+                int count = BE32(p, 9), o = 13;
+                for (int i = 0; i < count; i++)
+                {
+                    int start = o;
+                    int nlen = BE32(p, o);
+                    var n = Latin1.GetString(p, o + 4, nlen);
+                    o += 4 + nlen;
+                    o += 4 + BE32(p, o);
+                    o = SkipAttrs(p, o);
+                    if (n != name) continue;
+                    var q = new byte[p.Length - (o - start)];
+                    Buffer.BlockCopy(p, 0, q, 0, start);
+                    Buffer.BlockCopy(p, o, q, start, p.Length - o);
+                    PutBE32(q, 0, q.Length - 4);
+                    PutBE32(q, 9, count - 1);
+                    return q;
+                }
+            }
+            catch (IndexOutOfRangeException) { }
+            catch (ArgumentException) { }
+            return p;
         }
 
         // ------------------------------------------------------------ keeping

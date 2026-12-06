@@ -45,12 +45,12 @@ namespace Phonestick
         {
             _serial = serial;
             _command = command;
-            _watch = new FolderWatch(serial, watchCommand, dir =>
+            _folders.Notify = dir =>
             {
-                _folders.ChangedOnPhone(dir);
                 var utf8 = Encoding.UTF8.GetString(Encoding.GetEncoding(28591).GetBytes(dir));
                 ShellNotify.FolderChanged(drive + "\\" + utf8.Replace('/', '\\'));
-            });
+            };
+            _watch = new FolderWatch(serial, watchCommand, dir => _folders.ChangedOnPhone(dir));
             _folders.Watch = (dir, on) => _watch.Set(dir, on);
             _folders.Watching = () => _watch.Running;
             _listener = new TcpListener(IPAddress.Loopback, 0);
@@ -185,6 +185,11 @@ namespace Phonestick
         private readonly HashSet<uint> _changing = new HashSet<uint>();
         /// <summary>Read-only opens on their way to the phone: request id, path.</summary>
         private readonly Dictionary<uint, string> _opening = new Dictionary<uint, string>();
+        /// <summary>Opens that may write, on their way to the phone (request id, path), and their handles (handle, path).</summary>
+        private readonly Dictionary<uint, string> _writeOpening = new Dictionary<uint, string>();
+        private readonly Dictionary<string, string> _writeHandles = new Dictionary<string, string>();
+        /// <summary>Deletes on their way to the phone: request id, path.</summary>
+        private readonly Dictionary<uint, string> _removing = new Dictionary<uint, string>();
         /// <summary>Read-only handles sshfs holds: handle, path.</summary>
         private readonly Dictionary<string, string> _readOnly = new Dictionary<string, string>();
         /// <summary>Files sshfs closed, still open on the phone: path, (handle, when closed).</summary>
@@ -216,6 +221,8 @@ namespace Phonestick
             _client = client;
             _moved = moved;
             _folders = folders;
+            folders.ToPhone = SendToPhone;
+            folders.ToClient = SendToClient;
         }
 
         public void Run(string serial, string command)
@@ -336,6 +343,12 @@ namespace Phonestick
                             }
                         }
                         if (!keep && _files.TryGetValue(handle, out var f)) { Drop(f); _files.Remove(handle); }
+                        // A file written: its folder's listing has its size before the end.
+                        if (_writeHandles.TryGetValue(handle, out var written))
+                        {
+                            _writeHandles.Remove(handle);
+                            _folders.ChangedFromPc(new[] { written });
+                        }
                     }
                     if (keep) { SendToClient(OkAnswer((uint)BE32(p, 5))); return; }
                 }
@@ -349,13 +362,54 @@ namespace Phonestick
                 {
                     if (p.Length >= 9) _changing.Add((uint)BE32(p, 5));
                     foreach (var f in _files.Values) Drop(f);
-                    _folders.ChangedFromPc();
+                    if (type == FxpOpen && p.Length >= 9) _writeOpening[(uint)BE32(p, 5)] = Str(p, 9);
+                    // A delete: its folder's listing is changed once the phone says it is done (not read again).
+                    if (type == 13 && p.Length >= 13) _removing[(uint)BE32(p, 5)] = Str(p, 9);
+                    else _folders.ChangedFromPc(Touched(p, type));
                     // Files kept open could be the ones changing: closed for real first.
                     foreach (var k in _kept.Values) { _files.Remove(k.handle); SendToPhone(CloseRequest(NewId(), k.handle)); }
                     _kept.Clear();
                 }
             }
             SendToPhone(p, 0, p.Length);
+        }
+
+        /// <summary>The paths a changing request touches, or null when not known (then every listing goes). Under _gate.</summary>
+        private IList<string> Touched(byte[] p, byte type)
+        {
+            try
+            {
+                switch (type)
+                {
+                    case FxpOpen:
+                    case 9:  // setstat
+                    case 13: // remove
+                    case 14: // mkdir
+                    case 15: // rmdir
+                        return new[] { Str(p, 9) };
+                    case 18: // rename
+                    case 20: // symlink
+                    {
+                        int next = 9 + 4 + BE32(p, 9);
+                        return new[] { Str(p, 9), Str(p, next) };
+                    }
+                    case 6:  // write
+                    case 10: // fsetstat
+                        return _writeHandles.TryGetValue(Str(p, 9), out var path) ? new[] { path } : null;
+                    case FxpExtended:
+                    {
+                        var name = Str(p, 9);
+                        int o = 9 + 4 + BE32(p, 9);
+                        if (name == "posix-rename@openssh.com" || name == "hardlink@openssh.com")
+                            return new[] { Str(p, o), Str(p, o + 4 + BE32(p, o)) };
+                        if (name == "fsync@openssh.com")
+                            return _writeHandles.TryGetValue(Str(p, o), out var synced) ? new[] { synced } : null;
+                        return null;
+                    }
+                }
+            }
+            catch (IndexOutOfRangeException) { }
+            return null;
         }
 
         /// <summary>A request on a handle of ours (Lazy): answered here, or passed on once the phone opened the file.</summary>
@@ -594,12 +648,26 @@ namespace Phonestick
 
         private void FromPhone(byte[] buf, int pos, int n)
         {
-            _folders.FromPhone(buf, pos, n);
+            if (_folders.FromPhone(buf, pos, n)) return; // a listing page asked for ahead
             byte type = buf[pos + 4];
             if (n >= 9 && type != 2 /* version */)
             {
                 uint rid = (uint)BE32(buf, pos + 5);
-                lock (_gate) if (_changing.Remove(rid)) foreach (var f in _files.Values) Drop(f);
+                lock (_gate)
+                {
+                    if (_changing.Remove(rid)) foreach (var f in _files.Values) Drop(f);
+                    if (_removing.TryGetValue(rid, out var rpath))
+                    {
+                        _removing.Remove(rid);
+                        if (type == FxpStatus && n >= 13 && BE32(buf, pos + 9) == 0) _folders.RemovedFromPc(rpath);
+                        else _folders.ChangedFromPc(new[] { rpath });
+                    }
+                    if (_writeOpening.TryGetValue(rid, out var wpath))
+                    {
+                        _writeOpening.Remove(rid);
+                        if (type == FxpHandle) _writeHandles[Str(buf, pos + 9, n - 9)] = wpath;
+                    }
+                }
             }
             if ((type == FxpHandle || type == FxpStatus) && n >= 9)
             {
@@ -729,7 +797,34 @@ namespace Phonestick
 
         private void SendToPhone(byte[] b, int off, int n)
         {
+            if (Trace) Count(b, off, n);
             lock (_toPhone) AdbShell.Write(_net, b, off, n);
+        }
+
+        /// <summary>"trace" file in the settings folder: what goes to the phone is counted by kind, logged every 2 s.</summary>
+        private static readonly bool Trace = System.IO.File.Exists(System.IO.Path.Combine(Config.Dir, "trace"));
+        private readonly Dictionary<int, int> _counts = new Dictionary<int, int>();
+        private int _countsAt = Environment.TickCount;
+        private void Count(byte[] b, int off, int n)
+        {
+            lock (_counts)
+            {
+                int o = off;
+                while (o + 5 <= off + n)
+                {
+                    int len = BE32(b, o);
+                    if (len < 1) break;
+                    int t = b[o + 4];
+                    _counts[t] = _counts.TryGetValue(t, out var c) ? c + 1 : 1;
+                    o += 4 + len;
+                }
+                if (unchecked(Environment.TickCount - _countsAt) >= 2000)
+                {
+                    Log.Write("to phone: " + string.Join(" ", _counts.Select(kv => kv.Key + "x" + kv.Value)));
+                    _counts.Clear();
+                    _countsAt = Environment.TickCount;
+                }
+            }
         }
 
         private static byte[] ReadRequest(uint id, string handle, long off, int len)

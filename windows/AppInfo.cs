@@ -14,7 +14,7 @@ namespace Phonestick
         /// Version of the phone's file server (phone-server/, embedded in this exe). Raise it with
         /// any change there: the PC then empties the phone's folder and copies the server again.
         /// </summary>
-        public const string PhoneServerVersion = "5";
+        public const string PhoneServerVersion = "6";
         /// <summary>Private adb server port, so this app never disturbs other adb users and can
         /// shut its own server down (closing every connection to the phone) when done.</summary>
         public const int AdbPort = 5038;

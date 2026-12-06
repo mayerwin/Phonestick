@@ -556,7 +556,8 @@ namespace Phonestick
                 p = Phone.FindOnWifi(_cfg.PhoneSerial, 15000, Phone.LastFoundEndpoint ?? _cfg.LastEndpoint, () => _cancelled);
             }
             StopIfCancelled();
-            var seen = Phone.LastFoundEndpoint ?? (p != null && System.Text.RegularExpressions.Regex.IsMatch(p.Serial, @"^\d+\.\d+\.\d+\.\d+:\d+$") ? p.Serial : null);
+            var seen = Phone.LastFoundEndpoint ?? (p != null && System.Text.RegularExpressions.Regex.IsMatch(p.Serial, @"^\d+\.\d+\.\d+\.\d+:\d+$")
+                ? LanPath.RealEndpoint(p.Serial) ?? (p.Serial.StartsWith("127.") ? null : p.Serial) : null);
             if (seen != null && seen != _cfg.LastEndpoint)
             {
                 _cfg.LastEndpoint = seen; // its address is asked first next time

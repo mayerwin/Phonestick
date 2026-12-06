@@ -146,8 +146,9 @@ namespace Phonestick
             {
                 if (lastTry.TryGetValue(endpoint, out var t) && DateTime.UtcNow - t < TimeSpan.FromSeconds(4)) return false;
                 lastTry[endpoint] = DateTime.UtcNow;
-                var r = Adb("connect " + endpoint, 10000);
-                Log.Write("adb connect " + endpoint + ": " + r.All.Trim());
+                var via = LanPath.Endpoint(endpoint); // straight over the local network, past a VPN
+                var r = Adb("connect " + via, 10000);
+                Log.Write("adb connect " + endpoint + (via != endpoint ? " (via " + via + ")" : "") + ": " + r.All.Trim());
                 return r.Out.Contains("connected to");
             }
             // Another phone or an emulator on the same adb server is described once, not every round.
@@ -171,6 +172,14 @@ namespace Phonestick
                         continue;
                     }
                     if (d.state != "device" || others.Contains(d.serial)) continue;
+                    var m = Regex.Match(d.serial, @"^(\d+\.\d+\.\d+\.\d+):\d+$");
+                    if (m.Success && !d.serial.StartsWith("127.") && System.Net.IPAddress.TryParse(m.Groups[1].Value, out var dip)
+                        && LanPath.DirectSource(dip) != null)
+                    {
+                        // Connected through a detour (a VPN routing the home network): redone directly.
+                        Adb("disconnect " + Tools.Q(d.serial), 10000);
+                        continue;
+                    }
                     if (wantedSerialNo == "" && d.serial.StartsWith("emulator-")) continue;
                     var p = Describe(d.serial);
                     if (p != null && (wantedSerialNo == "" || p.SerialNo == wantedSerialNo)) return p;

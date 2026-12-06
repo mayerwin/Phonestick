@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -467,12 +468,34 @@ func (fs *files) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Each entry's details, several at a time: on the phone's shared storage each is a
+		// round trip to Android's media layer, so a folder of a thousand photos takes about a
+		// second one by one and a tenth of that in parallel.
+		infos := make([]os.FileInfo, len(entries))
+		var wg sync.WaitGroup
+		var next int64 = -1
+		for w := 0; w < 16; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(atomic.AddInt64(&next, 1))
+					if i >= len(entries) {
+						return
+					}
+					if strings.HasPrefix(entries[i].Name(), tempPrefix) {
+						continue // a file being written shows once complete
+					}
+					if fi, err := entries[i].Info(); err == nil {
+						infos[i] = fi
+					}
+				}
+			}()
+		}
+		wg.Wait()
 		out := make(listing, 0, len(entries))
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), tempPrefix) {
-				continue // a file being written shows once complete
-			}
-			if fi, err := e.Info(); err == nil {
+		for _, fi := range infos {
+			if fi != nil {
 				out = append(out, fi)
 			}
 		}

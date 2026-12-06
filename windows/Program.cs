@@ -62,8 +62,8 @@ namespace Phonestick
             }
 
             bool open = args.Any(a => a.Equals("--open", StringComparison.OrdinalIgnoreCase));
-            using (var openSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\" + AppInfo.Name + "-open"))
-            using (var mutex = new Mutex(true, "Local\\" + AppInfo.Name + "-tray", out bool first))
+            using (var openSignal = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\" + AppInfo.Id + "-open"))
+            using (var mutex = new Mutex(true, "Local\\" + AppInfo.Id + "-tray", out bool first))
             {
                 if (!first && afterUpdate)
                 {

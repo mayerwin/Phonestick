@@ -132,6 +132,8 @@ namespace Phonestick
             {
                 c = c >= 'Z' ? 'D' : (char)(c + 1);
                 if (c + ":" == after.ToUpperInvariant()) break;
+                // A test copy leaves P: (the usual letter) to the user's own Phonestick.
+                if (AppInfo.IsTest && c == 'P') continue;
                 if (!used.Contains(c + ":")) return c + ":";
             }
             return null;
@@ -275,7 +277,7 @@ namespace Phonestick
                 "-o", "idmap=user,uid=-1,gid=-1,umask=000,create_umask=000",
                 "-o", "rellinks,dothidden",
                 "-o", Tools.Q("volname=" + Regex.Replace(volname, "[,\"\\\\]", " ").Trim()),
-                "-o", "fstypename=" + AppInfo.Name,
+                "-o", "fstypename=" + AppInfo.Id,
             });
             var psi = new ProcessStartInfo(Tools.Sshfs, args)
             {
@@ -304,8 +306,8 @@ namespace Phonestick
                 _sd = null; // first, so its Exited handler knows this stop is on purpose
                 if (sd != null) { StopVol(sd); ShellNotify.DriveRemoved(sd.Drive); }
                 var m = _main;
+                _main = null; // also first: the drive ends on purpose, not by itself
                 if (m != null) { StopVol(m); ShellNotify.DriveRemoved(m.Drive); }
-                _main = null;
                 // Their exit is handled (WaitForExit above raises Exited): free the handles.
                 try { sd?.Proc?.Dispose(); m?.Proc?.Dispose(); } catch { }
             }
@@ -353,7 +355,8 @@ namespace Phonestick
                     foreach (ManagementObject o in s.Get())
                     {
                         var cmd = o["CommandLine"] as string ?? "";
-                        if (!cmd.Contains("directport=") || !cmd.Contains("fstypename=" + AppInfo.Name)) continue;
+                        if (!cmd.Contains("directport=") || !Regex.IsMatch(cmd,
+                            "fstypename=" + Regex.Escape(AppInfo.Id) + @"(?![-\w])")) continue;
                         try
                         {
                             using (var p = Process.GetProcessById(Convert.ToInt32(o["ProcessId"])))

@@ -18,7 +18,7 @@ type journal struct {
 }
 
 type record struct {
-	Op     string `json:"op"` // add, full, part, done
+	Op     string `json:"op"` // add, full, part, done; undo (Temp is the undo log of Target)
 	Temp   string `json:"temp"`
 	Target string `json:"target,omitempty"`
 	Fresh  bool   `json:"fresh,omitempty"`
@@ -27,11 +27,12 @@ type record struct {
 type leftover struct {
 	temp, target string
 	full         bool
+	undo         bool // temp is an undo log to apply to target
 }
 
 func openJournal(root string) *journal {
 	os.MkdirAll(journalDir, 0700)
-	f, err := os.OpenFile(filepath.Join(journalDir, strconv.Itoa(os.Getpid())+".jsonl"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0600)
+	f, err := os.OpenFile(filepath.Join(journalDir, bootID()+"-"+strconv.Itoa(os.Getpid())+".jsonl"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0600)
 	if err != nil {
 		return &journal{} // no journal: writes still work, only recovery after a kill is lost
 	}
@@ -47,7 +48,7 @@ func (j *journal) write(r record) {
 	}
 	b, _ := json.Marshal(r)
 	j.f.Write(append(b, '\n'))
-	if r.Op == "add" || r.Op == "done" {
+	if r.Op == "add" || r.Op == "undo" || r.Op == "done" {
 		j.f.Sync()
 	}
 }
@@ -64,6 +65,8 @@ func (j *journal) full(temp string, full bool) {
 	j.write(record{Op: op, Temp: temp})
 }
 
+func (j *journal) undo(log, target string) { j.write(record{Op: "undo", Temp: log, Target: target}) }
+
 func (j *journal) done(temp string) { j.write(record{Op: "done", Temp: temp}) }
 
 // sweep hands each unfinished file of servers no longer running to fix (true once handled),
@@ -71,8 +74,18 @@ func (j *journal) done(temp string) { j.write(record{Op: "done", Temp: temp}) }
 func (j *journal) sweep(fix func(leftover) bool) {
 	names, _ := filepath.Glob(filepath.Join(journalDir, "*.jsonl"))
 	for _, name := range names {
-		pid, err := strconv.Atoi(strings.TrimSuffix(filepath.Base(name), ".jsonl"))
-		if err != nil || pid == os.Getpid() || running(pid) {
+		// "BOOT-PID.jsonl": a journal from before the phone restarted is never of a running
+		// server, even if its process id is in use again. ("PID.jsonl" from older servers.)
+		base := strings.TrimSuffix(filepath.Base(name), ".jsonl")
+		boot := ""
+		if i := strings.LastIndexByte(base, '-'); i >= 0 {
+			boot, base = base[:i], base[i+1:]
+		}
+		pid, err := strconv.Atoi(base)
+		if err != nil {
+			continue
+		}
+		if boot == bootID() && (pid == os.Getpid() || running(pid)) || boot == "" && running(pid) {
 			continue
 		}
 		state := map[string]*leftover{}
@@ -89,11 +102,11 @@ func (j *journal) sweep(fix func(leftover) bool) {
 				continue
 			}
 			switch r.Op {
-			case "add":
+			case "add", "undo":
 				if _, ok := state[r.Temp]; !ok {
 					order = append(order, r.Temp)
 				}
-				state[r.Temp] = &leftover{temp: r.Temp, target: r.Target}
+				state[r.Temp] = &leftover{temp: r.Temp, target: r.Target, undo: r.Op == "undo"}
 			case "full", "part":
 				if l := state[r.Temp]; l != nil {
 					l.full = r.Op == "full"
@@ -113,6 +126,16 @@ func (j *journal) sweep(fix func(leftover) bool) {
 			os.Remove(name)
 		}
 	}
+}
+
+// bootID names this run of the phone (it changes at every restart), "0" if unknown.
+func bootID() string {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	id := strings.ReplaceAll(strings.TrimSpace(string(b)), "-", "")
+	if err != nil || len(id) < 8 {
+		return "0"
+	}
+	return id[:8]
 }
 
 // running tells whether a psftp process with this id is alive.

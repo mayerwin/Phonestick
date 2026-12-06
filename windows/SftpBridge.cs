@@ -145,10 +145,11 @@ namespace Phonestick
     /// and writes in parallel, so a read sent after a write could otherwise see the file
     /// before it.
     /// </summary>
-    internal sealed class SftpRelay
+    internal sealed partial class SftpRelay
     {
         private const byte FxpOpen = 3, FxpClose = 4, FxpRead = 5, FxpLstat = 7, FxpFstat = 8, FxpOpendir = 11,
-            FxpReaddir = 12, FxpRealpath = 16, FxpStat = 17, FxpReadlink = 19, FxpExtended = 200, FxpStatus = 101, FxpHandle = 102, FxpData = 103;
+            FxpReaddir = 12, FxpRealpath = 16, FxpStat = 17, FxpReadlink = 19, FxpExtended = 200, FxpStatus = 101, FxpHandle = 102, FxpData = 103,
+            FxpAttrs = 105;
         /// <summary>How long a file closed by sshfs stays open on the phone, ready to be opened again.</summary>
         private const int KeepOpenMs = 5000;
         private const int MaxKeptOpen = 64;
@@ -186,8 +187,21 @@ namespace Phonestick
         /// <summary>Read-only opens on their way to the phone: request id, path.</summary>
         private readonly Dictionary<uint, string> _opening = new Dictionary<uint, string>();
         /// <summary>Opens that may write, on their way to the phone (request id, path), and their handles (handle, path).</summary>
-        private readonly Dictionary<uint, string> _writeOpening = new Dictionary<uint, string>();
+        private readonly Dictionary<uint, (string path, bool modifies)> _writeOpening = new Dictionary<uint, (string, bool)>();
         private readonly Dictionary<string, string> _writeHandles = new Dictionary<string, string>();
+        /// <summary>Write handles whose file changed (created, emptied, written or resized): its folder is read again on close.</summary>
+        private readonly HashSet<string> _modified = new HashSet<string>();
+        /// <summary>
+        /// The details of files open for writing: the phone's first answer, then kept up to date
+        /// with what sshfs sends (sizes, times). sshfs asks for them after nearly every step of a
+        /// copy; each answer from here saves a round trip to the phone.
+        /// </summary>
+        private readonly Dictionary<string, byte[]> _wattrs = new Dictionary<string, byte[]>();
+        private readonly Dictionary<uint, string> _fstatAsked = new Dictionary<uint, string>();
+        /// <summary>Details of a file being opened for writing asked by path (sshfs does so with the open): id, path.</summary>
+        private readonly Dictionary<uint, string> _statAsked = new Dictionary<uint, string>();
+        /// <summary>Write handles with a write sent: details asked by path may be older than what is on its way.</summary>
+        private readonly HashSet<string> _wrote = new HashSet<string>();
         /// <summary>Deletes on their way to the phone: request id, path.</summary>
         private readonly Dictionary<uint, string> _removing = new Dictionary<uint, string>();
         /// <summary>Read-only handles sshfs holds: handle, path.</summary>
@@ -221,7 +235,7 @@ namespace Phonestick
             _client = client;
             _moved = moved;
             _folders = folders;
-            folders.ToPhone = SendToPhone;
+            folders.ToPhone = p => Soon(() => SendToPhone(p)); // asked from the thread reading the phone's answers
             folders.ToClient = SendToClient;
         }
 
@@ -281,11 +295,38 @@ namespace Phonestick
         private void FromClient(byte[] p)
         {
             if (_folders.FromClient(p, SendToClient)) return; // a listing or a file's details, from the kept listing
+            if (TraceAll && p.Length >= 13 && p[4] == FxpRead)
+            {
+                int hl = BE32(p, 9);
+                if (13 + hl + 12 <= p.Length) Log.Write("sshfs: read " + Str(p, 9).Replace("\u0001", "~") + " at " + BE64(p, 13 + hl) + " len " + BE32(p, 13 + hl + 8));
+            }
+            if (TraceAll && p.Length >= 9 && p[4] != 5 && p[4] != 6)
+                Log.Write("sshfs: type " + p[4] + " id " + (uint)BE32(p, 5) + (p.Length >= 13 ? " " + Str(p, 9, 120).Replace("\u0001", "~") : ""));
             byte type = p[4];
             if ((type == FxpRead || type == FxpFstat || type == FxpClose) && p.Length >= 13)
             {
                 var h = Str(p, 9);
                 if (h.StartsWith(LazyPrefix)) { FromClientLazy(h, p, type); return; }
+            }
+            if (type == FxpLstat && p.Length >= 13)
+            {
+                var path = Str(p, 9);
+                lock (_gate)
+                    if (_writeOpening.Values.Any(w => w.path == path) || _writeHandles.ContainsValue(path))
+                        _statAsked[(uint)BE32(p, 5)] = path;
+            }
+            if (type == FxpFstat && p.Length >= 13)
+            {
+                var h = Str(p, 9);
+                byte[] known = null;
+                lock (_gate)
+                {
+                    if (_writeHandles.ContainsKey(h))
+                    {
+                        if (!_wattrs.TryGetValue(h, out known)) _fstatAsked[(uint)BE32(p, 5)] = h;
+                    }
+                }
+                if (known != null) { SendToClient(SftpFolders.AttrsReplyFor((uint)BE32(p, 5), known)); return; }
             }
             if (type == FxpRead && p.Length >= 4 + 1 + 4 + 4)
             {
@@ -347,7 +388,9 @@ namespace Phonestick
                         if (_writeHandles.TryGetValue(handle, out var written))
                         {
                             _writeHandles.Remove(handle);
-                            _folders.ChangedFromPc(new[] { written });
+                            _wattrs.Remove(handle);
+                            _wrote.Remove(handle);
+                            if (_modified.Remove(handle)) _folders.ChangedFromPc(new[] { written });
                         }
                     }
                     if (keep) { SendToClient(OkAnswer((uint)BE32(p, 5))); return; }
@@ -358,20 +401,104 @@ namespace Phonestick
                        || (type == FxpExtended && ReadOnlyExtension(p))))
             {
                 // Anything that may change a file: nothing read ahead is used after it.
+                byte[] early = null;
                 lock (_gate)
                 {
+                    // Setting only a file's times (the last step of a copy) is answered at once and
+                    // sent on with an id of ours: its answer is not waited for. A time the phone
+                    // could not set is not worth a round trip per file.
+                    if ((type == 9 || type == 10) && TimesOnly(p))
+                    {
+                        early = OkAnswer((uint)BE32(p, 5));
+                        p = (byte[])p.Clone();
+                        PutBE32(p, 5, (int)NewId());
+                    }
                     if (p.Length >= 9) _changing.Add((uint)BE32(p, 5));
                     foreach (var f in _files.Values) Drop(f);
-                    if (type == FxpOpen && p.Length >= 9) _writeOpening[(uint)BE32(p, 5)] = Str(p, 9);
+                    bool modifies = type != FxpOpen || OpenModifies(p);
+                    if (type == FxpOpen && p.Length >= 9) _writeOpening[(uint)BE32(p, 5)] = (Str(p, 9), modifies);
+                    if ((type == 6 || type == 10) && p.Length >= 13) _modified.Add(Str(p, 9));
+                    if ((type == 6 || type == 10) && p.Length >= 13) _wrote.Add(Str(p, 9));
+                    if (type == 9 && p.Length >= 13)
+                        foreach (var kv in _writeHandles) if (kv.Value == Str(p, 9)) _wrote.Add(kv.Key);
+                    KeepAttrs(p, type);
                     // A delete: its folder's listing is changed once the phone says it is done (not read again).
                     if (type == 13 && p.Length >= 13) _removing[(uint)BE32(p, 5)] = Str(p, 9);
-                    else _folders.ChangedFromPc(Touched(p, type));
+                    // An open that neither creates nor empties the file changes nothing yet (Explorer
+                    // opens each file it moves this way): its folder stays until something is written.
+                    else if (modifies) _folders.ChangedFromPc(Touched(p, type));
                     // Files kept open could be the ones changing: closed for real first.
                     foreach (var k in _kept.Values) { _files.Remove(k.handle); SendToPhone(CloseRequest(NewId(), k.handle)); }
                     _kept.Clear();
                 }
+                if (early != null)
+                {
+                    SendToPhone(p, 0, p.Length);
+                    SendToClient(early);
+                    return;
+                }
             }
             SendToPhone(p, 0, p.Length);
+        }
+
+        /// <summary>An OPEN that creates or empties the file (or may: create or truncate flag).</summary>
+        private static bool OpenModifies(byte[] p)
+        {
+            if (p.Length < 13) return true;
+            int nlen = BE32(p, 9);
+            if (nlen < 0 || 13 + nlen + 4 > p.Length) return true;
+            return (BE32(p, 13 + nlen) & (0x08 | 0x10)) != 0;
+        }
+
+        /// <summary>Where a SETSTAT (path) or FSETSTAT (handle) packet's attributes start, or -1.</summary>
+        private static int AttrsAt(byte[] p)
+        {
+            if (p.Length < 13) return -1;
+            int o = 13 + BE32(p, 9);
+            return o >= 13 && o + 4 <= p.Length ? o : -1;
+        }
+
+        /// <summary>A SETSTAT or FSETSTAT that sets only the access and modification times.</summary>
+        private static bool TimesOnly(byte[] p)
+        {
+            int o = AttrsAt(p);
+            return o > 0 && BE32(p, o) == 0x8 && o + 12 <= p.Length;
+        }
+
+        /// <summary>Keeps the details of files open for writing current with what sshfs sends. Under _gate.</summary>
+        private void KeepAttrs(byte[] p, byte type)
+        {
+            try
+            {
+                if (type == 6 && p.Length >= 13) // write: the size grows to its end, the time is now
+                {
+                    var h = Str(p, 9);
+                    if (!_wattrs.TryGetValue(h, out var a)) return;
+                    int o = 13 + BE32(p, 9);
+                    long end = BE64(p, o) + (uint)BE32(p, o + 8);
+                    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    _wattrs[h] = Attrs.Change(a, sz => Math.Max(sz, end), now, now);
+                }
+                else if (type == 10 || type == 9)
+                {
+                    int o = AttrsAt(p);
+                    if (o < 0) return;
+                    uint flags = (uint)BE32(p, o);
+                    int q = o + 4;
+                    long? size = null; long? at = null, mt = null;
+                    if ((flags & 0x1) != 0) { size = BE64(p, q); q += 8; }
+                    if ((flags & 0x2) != 0) q += 8;
+                    if ((flags & 0x4) != 0) q += 4;
+                    if ((flags & 0x8) != 0) { at = (uint)BE32(p, q); mt = (uint)BE32(p, q + 4); }
+                    var key = Str(p, 9);
+                    foreach (var h in new List<string>(_wattrs.Keys))
+                    {
+                        if (type == 10 ? h != key : _writeHandles[h] != key) continue;
+                        _wattrs[h] = Attrs.Change(_wattrs[h], sz => size ?? sz, at, mt);
+                    }
+                }
+            }
+            catch (IndexOutOfRangeException) { }
         }
 
         /// <summary>The paths a changing request touches, or null when not known (then every listing goes). Under _gate.</summary>
@@ -437,6 +564,7 @@ namespace Phonestick
                 else FromClient(WithHandle(p, real));
                 return;
             }
+            if (type == FxpRead && ReadFromHead(h, z, p)) return;
             byte[] send = null;
             string ready = null;
             lock (_gate)
@@ -487,8 +615,13 @@ namespace Phonestick
                 foreach (var q in queue) SendToClient(WithId(z.Failed, BE32(q, 5)));
                 return;
             }
-            foreach (var q in queue) FromClient(WithHandle(q, z.Real));
-            if (closed) CloseOurs(z.Real);
+            // Not on this thread, which reads the phone's answers: see Soon.
+            var real = z.Real;
+            Soon(() =>
+            {
+                foreach (var q in queue) FromClient(WithHandle(q, real));
+                if (closed) CloseOurs(real);
+            });
         }
 
         /// <summary>Closes a handle sshfs no longer holds (kept open a while, like a close from sshfs).</summary>
@@ -609,7 +742,8 @@ namespace Phonestick
                 else
                 {
                     _ours.Remove(c.Id); // its answer, when it comes, is thrown away
-                    if (c.Waiting != null) foreach (var w in c.Waiting) SendToPhone(w, 0, w.Length);
+                    // Sent later, off the lock: Drop also runs on the thread reading the phone's answers (see Soon).
+                    if (c.Waiting != null) { var ws = c.Waiting; Soon(() => { foreach (var w in ws) SendToPhone(w, 0, w.Length); }); }
                 }
             }
             f.Chunks.Clear();
@@ -648,6 +782,8 @@ namespace Phonestick
 
         private void FromPhone(byte[] buf, int pos, int n)
         {
+            if (TraceAll && n >= 9 && buf[pos + 4] != FxpData) Log.Write("phone: type " + buf[pos + 4] + " id " + (uint)BE32(buf, pos + 5));
+            if (HeadReply(buf, pos, n)) return; // the start of a file fetched ahead (SftpHeads)
             if (_folders.FromPhone(buf, pos, n)) return; // a listing page asked for ahead
             byte type = buf[pos + 4];
             if (n >= 9 && type != 2 /* version */)
@@ -662,10 +798,40 @@ namespace Phonestick
                         if (type == FxpStatus && n >= 13 && BE32(buf, pos + 9) == 0) _folders.RemovedFromPc(rpath);
                         else _folders.ChangedFromPc(new[] { rpath });
                     }
-                    if (_writeOpening.TryGetValue(rid, out var wpath))
+                    if (_writeOpening.TryGetValue(rid, out var wopen))
                     {
                         _writeOpening.Remove(rid);
-                        if (type == FxpHandle) _writeHandles[Str(buf, pos + 9, n - 9)] = wpath;
+                        if (type == FxpHandle)
+                        {
+                            var wh = Str(buf, pos + 9, n - 9);
+                            _writeHandles[wh] = wopen.path;
+                            if (wopen.modifies) _modified.Add(wh);
+                        }
+                    }
+                    if (_statAsked.TryGetValue(rid, out var spath))
+                    {
+                        // Asked right after the open, before any write: the new file's details.
+                        _statAsked.Remove(rid);
+                        if (type == FxpAttrs)
+                            foreach (var kv in _writeHandles)
+                                if (kv.Value == spath && !_wattrs.ContainsKey(kv.Key) && !_wrote.Contains(kv.Key))
+                                {
+                                    var a = new byte[n - 9];
+                                    Buffer.BlockCopy(buf, pos + 9, a, 0, a.Length);
+                                    _wattrs[kv.Key] = a;
+                                }
+                    }
+                    if (_fstatAsked.TryGetValue(rid, out var fh))
+                    {
+                        _fstatAsked.Remove(rid);
+                        // Only before anything was sent that changes the file: the phone runs writes
+                        // alongside other requests, so a later answer could miss some on their way.
+                        if (type == FxpAttrs && _writeHandles.ContainsKey(fh) && !_wrote.Contains(fh))
+                        {
+                            var a = new byte[n - 9];
+                            Buffer.BlockCopy(buf, pos + 9, a, 0, a.Length);
+                            _wattrs[fh] = a;
+                        }
                     }
                 }
             }
@@ -798,11 +964,72 @@ namespace Phonestick
         private void SendToPhone(byte[] b, int off, int n)
         {
             if (Trace) Count(b, off, n);
+            if (AppInfo.TestDelayMs > 0) { Delayed(b, off, n); return; }
             lock (_toPhone) AdbShell.Write(_net, b, off, n);
+        }
+
+        /// <summary>
+        /// Work that sends to the phone, started by an answer from the phone, runs here, in order,
+        /// not on the thread reading the phone's answers. That thread must never wait to send:
+        /// while a big copy fills the way to the phone, the phone itself waits for its answers
+        /// to be read before it reads more, and both would wait for ever.
+        /// </summary>
+        private void Soon(Action a)
+        {
+            lock (_soonGate)
+            {
+                if (_soon == null)
+                {
+                    _soon = new System.Collections.Concurrent.BlockingCollection<Action>();
+                    new Thread(() =>
+                    {
+                        foreach (var x in _soon.GetConsumingEnumerable())
+                        {
+                            if (_ended) continue;
+                            try { x(); } catch { }
+                        }
+                    }) { IsBackground = true, Name = "sftp to phone, later" }.Start();
+                }
+            }
+            _soon.Add(a);
+        }
+        private System.Collections.Concurrent.BlockingCollection<Action> _soon;
+        private readonly object _soonGate = new object();
+
+        // Test copies only (PHONESTICK_TEST_DELAY_MS): everything sent to the phone waits that
+        // long first, in order, like a phone whose Wi-Fi dozes. Times then count round trips.
+        private System.Collections.Concurrent.BlockingCollection<(int due, byte[] data)> _delayed;
+        private void Delayed(byte[] b, int off, int n)
+        {
+            lock (_toPhone)
+            {
+                if (_delayed == null)
+                {
+                    _delayed = new System.Collections.Concurrent.BlockingCollection<(int, byte[])>();
+                    new Thread(() =>
+                    {
+                        try
+                        {
+                            foreach (var (due, data) in _delayed.GetConsumingEnumerable())
+                            {
+                                int wait = unchecked(due - Environment.TickCount);
+                                if (wait > 0) Thread.Sleep(wait);
+                                lock (_toPhone) AdbShell.Write(_net, data, 0, data.Length);
+                            }
+                        }
+                        catch { try { _net.Dispose(); } catch { } }
+                    }) { IsBackground = true, Name = "sftp test delay" }.Start();
+                }
+                var copy = new byte[n];
+                Buffer.BlockCopy(b, off, copy, 0, n);
+                _delayed.Add((Environment.TickCount + AppInfo.TestDelayMs, copy));
+            }
         }
 
         /// <summary>"trace" file in the settings folder: what goes to the phone is counted by kind, logged every 2 s.</summary>
         private static readonly bool Trace = System.IO.File.Exists(System.IO.Path.Combine(Config.Dir, "trace"));
+        /// <summary>"trace-all" file: every request from sshfs is logged (type, id, path), to see which wait on which.</summary>
+        private static readonly bool TraceAll = System.IO.File.Exists(System.IO.Path.Combine(Config.Dir, "trace-all"));
         private readonly Dictionary<int, int> _counts = new Dictionary<int, int>();
         private int _countsAt = Environment.TickCount;
         private void Count(byte[] b, int off, int n)
@@ -963,5 +1190,38 @@ namespace Phonestick
             }
             return true;
         }
+    }
+}
+
+namespace Phonestick
+{
+    /// <summary>SFTP file attributes (version 3): read, changed, written back.</summary>
+    internal static class Attrs
+    {
+        /// <summary>
+        /// A copy of these attributes with the size passed through <paramref name="size"/> (when
+        /// they carry one) and the times set (when given and they carry them). Extended pairs are
+        /// kept as they are.
+        /// </summary>
+        public static byte[] Change(byte[] a, Func<long, long> size, long? atime, long? mtime)
+        {
+            var b = (byte[])a.Clone();
+            uint flags = (uint)Get32(b, 0);
+            int o = 4;
+            if ((flags & 0x1) != 0) { Put64(b, o, size(Get64(b, o))); o += 8; }
+            if ((flags & 0x2) != 0) o += 8;
+            if ((flags & 0x4) != 0) o += 4;
+            if ((flags & 0x8) != 0)
+            {
+                if (atime.HasValue) Put32(b, o, (int)atime.Value);
+                if (mtime.HasValue) Put32(b, o + 4, (int)mtime.Value);
+            }
+            return b;
+        }
+
+        private static int Get32(byte[] b, int o) => (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+        private static long Get64(byte[] b, int o) => ((long)(uint)Get32(b, o) << 32) | (uint)Get32(b, o + 4);
+        private static void Put32(byte[] b, int o, int v) { b[o] = (byte)(v >> 24); b[o + 1] = (byte)(v >> 16); b[o + 2] = (byte)(v >> 8); b[o + 3] = (byte)v; }
+        private static void Put64(byte[] b, int o, long v) { Put32(b, o, (int)(v >> 32)); Put32(b, o + 4, (int)v); }
     }
 }

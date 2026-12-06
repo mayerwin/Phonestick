@@ -299,7 +299,7 @@ namespace Phonestick
         /// when the panel opens, so a tray app left running for weeks still checks, with no timer.</summary>
         private void MaybeCheckForUpdates()
         {
-            if (!_cfg.CheckUpdates || _updateChecking || Demo || DemoIdle) return;
+            if (!_cfg.CheckUpdates || AppInfo.IsTest || _updateChecking || Demo || DemoIdle) return;
             if (DateTime.UtcNow - _cfg.LastUpdateCheck < Updater.Interval) return;
             CheckForUpdates(manual: false);
         }
@@ -711,7 +711,7 @@ namespace Phonestick
                     try
                     {
                         RefreshMenu();
-                        if (error != null && !silent) MessageBox.Show(error, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        if (error != null && !silent && !AppInfo.IsTest) MessageBox.Show(error, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     finally { after?.Invoke(); } // always: for an update, this relaunches or rolls back
                 }, null);
@@ -773,6 +773,7 @@ namespace Phonestick
 
         private static void Explore(string drive)
         {
+            if (AppInfo.IsTest) return;
             try { Process.Start("explorer.exe", drive + "\\"); } catch { }
         }
 

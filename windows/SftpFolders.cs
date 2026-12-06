@@ -20,8 +20,8 @@ namespace Phonestick
     /// </summary>
     internal sealed class SftpFolders
     {
-        private const byte FxpClose = 4, FxpLstat = 7, FxpOpendir = 11, FxpReaddir = 12, FxpStat = 17,
-            FxpStatus = 101, FxpHandle = 102, FxpName = 104, FxpAttrs = 105;
+        private const byte FxpClose = 4, FxpLstat = 7, FxpOpendir = 11, FxpReaddir = 12, FxpStat = 17, FxpExtended = 200,
+            FxpStatus = 101, FxpHandle = 102, FxpName = 104, FxpAttrs = 105, FxpExtendedReply = 201;
         private const int MaxFolders = 256;
         /// <summary>How long a listing is used when the phone cannot tell us about changes.</summary>
         private const int UnwatchedMs = 30000;
@@ -136,7 +136,17 @@ namespace Phonestick
                         int slash = path.LastIndexOf('/');
                         var dir = slash < 0 ? "" : path.Substring(0, slash);
                         var name = slash < 0 ? path : path.Substring(slash + 1);
-                        if (name.Length == 0) return false;
+                        // A folder's own details: sshfs asks for those of the folder it works in
+                        // before nearly every step (several times for one copy or delete).
+                        // (Lstat only: a link's own details differ from those of the folder it points to.)
+                        if (type == FxpLstat && _dirAttrs.TryGetValue(path, out var known))
+                        {
+                            int age = unchecked(Environment.TickCount - known.at);
+                            var kept = IsDir(known.attrs) ? Fresh(path) : null;
+                            if (age < (kept != null && kept.Watched && Watching() ? DirWatchedMs : DirMs)) { reply(AttrsReply(id, known.attrs)); return true; }
+                            _dirAttrs.Remove(path);
+                        }
+                        if (name.Length == 0) return Ask(id, path, type);
                         var l = Fresh(dir);
                         byte[] attrs = null;
                         if (l == null || !l.Attrs.TryGetValue(name, out attrs))
@@ -145,16 +155,81 @@ namespace Phonestick
                             // soon as it has the names, and the phone already sent them with the names.
                             foreach (var f in _filling.Values)
                                 if (f.Dir == dir && f.Generation == _generation && f.Listing.Attrs.TryGetValue(name, out attrs)) break;
-                            if (attrs == null) return false;
+                            if (attrs == null)
+                            {
+                                // Not in a complete listing the phone keeps us told about: not there.
+                                // (Windows checks a name is free before every copy into a folder.)
+                                // The phone's shared storage ignores case: a name that differs only in
+                                // case is the phone's to answer.
+                                // Not while the phone's reports for this folder are held back (EchoMs).
+                                if (l != null && l.Watched && Watching() && !_ownAt.ContainsKey(dir) && !HasIgnoringCase(l, name)) { reply(Status(id, 2)); return true; }
+                                return Ask(id, path, type);
+                            }
                         }
                         // A listing holds a link's own details: what it points to is the phone's to say.
-                        if (type == FxpStat && IsLink(attrs)) return false;
+                        if (type == FxpStat && IsLink(attrs)) return Ask(id, path, type);
                         reply(AttrsReply(id, attrs));
                         return true;
+                    }
+                    case FxpExtended:
+                    {
+                        // Free space: asked for very often, and a few seconds old is fine.
+                        if (Str(p, 9) != "statvfs@openssh.com") return false;
+                        var key = Latin1.GetString(p, 9, p.Length - 9);
+                        if (_statvfs != null && key == _statvfsKey && unchecked(Environment.TickCount - _statvfsAt) < StatvfsMs)
+                        {
+                            reply(WithId(_statvfs, id));
+                            return true;
+                        }
+                        _asking[id] = AskStatvfs;
+                        _statvfsAsked[id] = key;
+                        return false;
                     }
                 }
             }
             return false;
+        }
+
+        // Details the phone gave for a path (a folder's own, or a file's in a folder not listed)
+        // and the free space, kept briefly (see Answer). They go with any change to that path
+        // or its folder. A folder's details change only when its entries do: kept while the
+        // phone watches its listing for us (up to DirWatchedMs), else for DirMs, which covers
+        // the bursts of questions sshfs asks around each step.
+        private const int DirMs = 2000, DirWatchedMs = 30000, StatvfsMs = 5000, AskDir = 1, AskStatvfs = 2;
+        private readonly Dictionary<string, (byte[] attrs, int at)> _dirAttrs = new Dictionary<string, (byte[], int)>(StringComparer.Ordinal);
+        private byte[] _statvfs;
+        private string _statvfsKey;
+        private int _statvfsAt;
+        private readonly Dictionary<uint, int> _asking = new Dictionary<uint, int>();
+        private readonly Dictionary<uint, string> _statvfsAsked = new Dictionary<uint, string>(), _askedPath = new Dictionary<uint, string>();
+        private readonly Dictionary<uint, int> _askedGen = new Dictionary<uint, int>(); // nothing changed since: the answer can be kept
+
+        private static bool HasIgnoringCase(Listing l, string name)
+        {
+            // Names are raw UTF-8 bytes here: case is compared for plain ASCII names only.
+            foreach (var c in name) if (c >= 0x80) return true;
+            foreach (var k in l.Attrs.Keys) if (string.Equals(k, name, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        /// <summary>A file's details asked of the phone: kept if it is a folder. False (not answered here). Under _gate.</summary>
+        private bool Ask(uint id, string path, byte type)
+        {
+            if (type != FxpLstat) return false;
+            _asking[id] = AskDir;
+            _askedPath[id] = path;
+            _askedGen[id] = _generation;
+            return false;
+        }
+
+        /// <summary>Entries of this folder changed: its own details, and those kept of its files, go. Under _gate.</summary>
+        private void TopChanged(string dir)
+        {
+            _dirAttrs.Remove(dir);
+            var prefix = dir.Length == 0 ? "" : dir + "/";
+            foreach (var k in new List<string>(_dirAttrs.Keys))
+                if (k.Length > prefix.Length && k.StartsWith(prefix, StringComparison.Ordinal) && k.IndexOf('/', prefix.Length) < 0)
+                    _dirAttrs.Remove(k);
         }
 
         /// <summary>A regular file's attributes from a current listing, else null.</summary>
@@ -177,6 +252,26 @@ namespace Phonestick
 
         public static byte[] AttrsReplyFor(uint id, byte[] attrs) => AttrsReply(id, attrs);
 
+        /// <summary>The regular files of a folder's current listing (raw names), in the phone's order; empty if not kept.</summary>
+        public List<string> Files(string rawDir)
+        {
+            var dir = Norm(rawDir);
+            var list = new List<string>();
+            lock (_gate)
+            {
+                var l = Fresh(dir);
+                if (l == null) return list;
+                foreach (var kv in l.Attrs)
+                {
+                    uint flags = (uint)BE32(kv.Value, 0);
+                    if ((flags & 0x4) == 0) continue;
+                    int o = 4 + ((flags & 0x1) != 0 ? 8 : 0) + ((flags & 0x2) != 0 ? 8 : 0);
+                    if ((BE32(kv.Value, o) & 0xF000) == 0x8000) list.Add(dir.Length == 0 ? kv.Key : dir + "/" + kv.Key);
+                }
+            }
+            return list;
+        }
+
         /// <summary>
         /// A reply from the phone: looked at to fill listings. True when it answers a page asked
         /// for ahead (then it is not for sshfs).
@@ -191,6 +286,29 @@ namespace Phonestick
             bool ours = false;
             lock (_gate)
             {
+                if (_asking.TryGetValue(id, out var kind))
+                {
+                    _asking.Remove(id);
+                    _statvfsAsked.TryGetValue(id, out var key);
+                    _statvfsAsked.Remove(id);
+                    _askedPath.TryGetValue(id, out var asked);
+                    _askedPath.Remove(id);
+                    bool same = _askedGen.TryGetValue(id, out var gen) && gen == _generation;
+                    _askedGen.Remove(id);
+                    if (kind == AskDir && type == FxpAttrs && asked != null && same)
+                    {
+                        var a = new byte[n - 9];
+                        Buffer.BlockCopy(buf, pos + 9, a, 0, n - 9);
+                        _dirAttrs[asked] = (a, Environment.TickCount);
+                    }
+                    else if (kind == AskStatvfs && type == FxpExtendedReply)
+                    {
+                        _statvfs = new byte[n];
+                        Buffer.BlockCopy(buf, pos, _statvfs, 0, n);
+                        _statvfsKey = key;
+                        _statvfsAt = Environment.TickCount;
+                    }
+                }
                 if (type == FxpHandle && _opening.TryGetValue(id, out var dir))
                 {
                     _opening.Remove(id);
@@ -278,6 +396,7 @@ namespace Phonestick
                 _generation++;
                 if (paths == null)
                 {
+                    _dirAttrs.Clear();
                     foreach (var dir in _folders.Keys) Watch(dir, false);
                     _folders.Clear();
                     _order.Clear();
@@ -288,7 +407,10 @@ namespace Phonestick
                     var path = Norm(raw);
                     int slash = path.LastIndexOf('/');
                     Drop(slash < 0 ? "" : path.Substring(0, slash));
+                    TopChanged(slash < 0 ? "" : path.Substring(0, slash));
                     if (path.Length == 0) continue;
+                    foreach (var d in new List<string>(_dirAttrs.Keys))
+                        if (d == path || d.StartsWith(path + "/", StringComparison.Ordinal)) _dirAttrs.Remove(d);
                     Drop(path);
                     foreach (var d in new List<string>(_folders.Keys))
                         if (d.StartsWith(path + "/", StringComparison.Ordinal)) Drop(d);
@@ -320,6 +442,7 @@ namespace Phonestick
                     return;
                 }
                 _generation++;
+                TopChanged(dir);
                 if (_folders.Remove(dir)) _order.Remove(dir);
             }
             Notify(dir);
@@ -343,6 +466,7 @@ namespace Phonestick
             {
                 _generation++; // a listing being read now may still have it
                 _ownAt[dir] = Environment.TickCount;
+                TopChanged(dir);
                 if (_echoTimer == null) _echoTimer = new Timer(_ => EchoTick(), null, 500, 500);
                 Drop(path); // in case it was a folder's own listing
                 if (!_folders.TryGetValue(dir, out var l)) return;
@@ -362,6 +486,7 @@ namespace Phonestick
                     _ownAt.Remove(dir);
                     if (!_deferred.Remove(dir)) continue;
                     _generation++;
+                    TopChanged(dir);
                     if (_folders.Remove(dir)) _order.Remove(dir);
                     due.Add(dir);
                 }
@@ -479,6 +604,14 @@ namespace Phonestick
             }
             if (o > p.Length) throw new IndexOutOfRangeException();
             return o;
+        }
+
+        private static bool IsDir(byte[] attrs)
+        {
+            uint flags = (uint)BE32(attrs, 0);
+            if ((flags & 0x4) == 0) return false;
+            int o = 4 + ((flags & 0x1) != 0 ? 8 : 0) + ((flags & 0x2) != 0 ? 8 : 0);
+            return o + 4 <= attrs.Length && (BE32(attrs, o) & 0xF000) == 0x4000;
         }
 
         private static bool IsLink(byte[] attrs)

@@ -260,7 +260,7 @@ namespace Phonestick
         private static Vol StartSshfs(Phone p, string drive, string volname, string folder)
         {
             var quoted = "'" + folder.Replace("'", "'\\''") + "'";
-            var bridge = new SftpBridge(p.Serial, "exec " + ServerFile + " " + quoted, "exec " + ServerFile + " watch " + quoted, drive);
+            var bridge = new SftpBridge(p.Serial, "exec " + ServerFile + " " + quoted, "exec " + ServerFile + " watch " + quoted, "exec " + ServerFile + " fetch " + quoted, drive);
             var args = string.Join(" ", new[]
             {
                 "127.0.0.1:", drive, "-f",

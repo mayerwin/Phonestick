@@ -12,6 +12,36 @@ namespace Phonestick
 
         public static void Write(string msg)
         {
+            if (Tracing)
+            {
+                // Every request is logged then: written in batches, so tracing barely slows the drive.
+                lock (Pending)
+                {
+                    Pending.Add(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg);
+                    if (_flusher == null) _flusher = new System.Threading.Timer(_ => Flush(), null, 200, 200);
+                }
+                return;
+            }
+            Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + Environment.NewLine);
+        }
+
+        private static readonly System.Collections.Generic.List<string> Pending = new System.Collections.Generic.List<string>();
+        private static System.Threading.Timer _flusher;
+
+        private static void Flush()
+        {
+            string text;
+            lock (Pending)
+            {
+                if (Pending.Count == 0) return;
+                text = string.Join(Environment.NewLine, Pending) + Environment.NewLine;
+                Pending.Clear();
+            }
+            Append(text);
+        }
+
+        private static void Append(string text)
+        {
             try
             {
                 lock (Gate)
@@ -25,7 +55,7 @@ namespace Phonestick
                         File.Delete(old);
                         File.Move(path, old);
                     }
-                    File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + Environment.NewLine);
+                    File.AppendAllText(path, text);
                 }
             }
             catch { }

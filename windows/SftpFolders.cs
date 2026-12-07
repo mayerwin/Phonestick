@@ -226,6 +226,8 @@ namespace Phonestick
         private void TopChanged(string dir)
         {
             _dirAttrs.Remove(dir);
+            // Kept file content stays: each piece is checked against the file's details in the
+            // listing, which is read again after a change (see ContentRead).
             var prefix = dir.Length == 0 ? "" : dir + "/";
             foreach (var k in new List<string>(_dirAttrs.Keys))
                 if (k.Length > prefix.Length && k.StartsWith(prefix, StringComparison.Ordinal) && k.IndexOf('/', prefix.Length) < 0)
@@ -251,6 +253,117 @@ namespace Phonestick
         }
 
         public static byte[] AttrsReplyFor(uint id, byte[] attrs) => AttrsReply(id, attrs);
+
+        // ------------------------------------------------------------ file content
+
+        /// <summary>
+        /// Pieces of files as the phone sent them, kept across opens: Windows opens a photo many
+        /// times (details, thumbnail, sort) and reads the same parts each time. A piece is used
+        /// only while the file's details in the kept listing are those it had then, and goes
+        /// with any change to the file or its folder.
+        /// </summary>
+        private sealed class Content
+        {
+            public byte[] Attrs;
+            public readonly Dictionary<long, byte[]> Blocks = new Dictionary<long, byte[]>();
+            public long Bytes;
+        }
+        public const int Block = 32768;
+        private const long MaxContent = 256L << 20;
+        private readonly Dictionary<string, Content> _content = new Dictionary<string, Content>(StringComparer.Ordinal);
+        private readonly LinkedList<string> _contentOrder = new LinkedList<string>(); // least recently used first
+        private long _contentBytes;
+
+        public int Generation { get { lock (_gate) return _generation; } }
+
+        /// <summary>The phone's answer to this read from kept pieces (data, or end of file), else null.</summary>
+        public byte[] ContentRead(string rawPath, long off, int want, uint id)
+        {
+            if (want <= 0 || want > Block || off < 0 || off % Block != 0) return null;
+            var path = Norm(rawPath);
+            lock (_gate)
+            {
+                if (!_content.TryGetValue(path, out var c)) return null;
+                var now = AttrsOf(path);
+                if (now == null || !SameBytes(now, c.Attrs)) { ContentDrop(path); return null; }
+                long size = SizeOf(now);
+                if (off >= size) return Status(id, 1);
+                if (!c.Blocks.TryGetValue(off, out var b)) return null;
+                int n = (int)Math.Min(want, size - off);
+                if (b.Length < n) return null;
+                _contentOrder.Remove(path);
+                _contentOrder.AddLast(path);
+                var p = new byte[13 + n];
+                PutBE32(p, 0, p.Length - 4);
+                p[4] = 103; // data
+                PutBE32(p, 5, (int)id);
+                PutBE32(p, 9, n);
+                Buffer.BlockCopy(b, 0, p, 13, n);
+                return p;
+            }
+        }
+
+        /// <summary>Keeps the phone's bytes for a piece, if nothing changed since it was asked for (generation).</summary>
+        public void ContentKeep(string rawPath, long off, byte[] src, int at, int n, int gen)
+        {
+            var path = Norm(rawPath);
+            lock (_gate)
+            {
+                if (gen != _generation) return;
+                var attrs = AttrsOf(path);
+                if (attrs == null) return;
+                if (!_content.TryGetValue(path, out var c) || !SameBytes(c.Attrs, attrs))
+                {
+                    ContentDrop(path);
+                    c = new Content { Attrs = attrs };
+                    _content[path] = c;
+                    _contentOrder.AddLast(path);
+                }
+                if (c.Blocks.TryGetValue(off, out var old)) { c.Bytes -= old.Length; _contentBytes -= old.Length; }
+                var b = new byte[n];
+                Buffer.BlockCopy(src, at, b, 0, n);
+                c.Blocks[off] = b;
+                c.Bytes += n;
+                _contentBytes += n;
+                while (_contentBytes > MaxContent && _contentOrder.Count > 0) ContentDrop(_contentOrder.First.Value);
+            }
+        }
+
+        /// <summary>Forgets the kept pieces of a file. Under _gate.</summary>
+        private void ContentDrop(string path)
+        {
+            if (!_content.TryGetValue(path, out var c)) return;
+            _content.Remove(path);
+            _contentOrder.Remove(path);
+            _contentBytes -= c.Bytes;
+        }
+
+        /// <summary>Forgets the kept pieces of the files in a folder (and below it, when <paramref name="deep"/>). Under _gate.</summary>
+        private void ContentDropIn(string dir, bool deep)
+        {
+            if (_content.Count == 0) return;
+            var prefix = dir.Length == 0 ? "" : dir + "/";
+            foreach (var k in new List<string>(_content.Keys))
+                if (k.StartsWith(prefix, StringComparison.Ordinal) && (deep || k.IndexOf('/', prefix.Length) < 0)) ContentDrop(k);
+        }
+
+        /// <summary>A file's details from a current listing (any kind), else null. Under _gate.</summary>
+        private byte[] AttrsOf(string path)
+        {
+            int slash = path.LastIndexOf('/');
+            var l = Fresh(slash < 0 ? "" : path.Substring(0, slash));
+            return l != null && l.Attrs.TryGetValue(slash < 0 ? path : path.Substring(slash + 1), out var a) ? a : null;
+        }
+
+        private static bool SameBytes(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        private static long SizeOf(byte[] attrs) =>
+            (BE32(attrs, 0) & 0x1) != 0 ? ((long)(uint)BE32(attrs, 4) << 32) | (uint)BE32(attrs, 8) : long.MaxValue;
 
         /// <summary>The regular files of a folder's current listing (raw names), in the phone's order; empty if not kept.</summary>
         public List<string> Files(string rawDir)
@@ -397,6 +510,7 @@ namespace Phonestick
                 if (paths == null)
                 {
                     _dirAttrs.Clear();
+                    _content.Clear(); _contentOrder.Clear(); _contentBytes = 0;
                     foreach (var dir in _folders.Keys) Watch(dir, false);
                     _folders.Clear();
                     _order.Clear();
@@ -411,6 +525,8 @@ namespace Phonestick
                     if (path.Length == 0) continue;
                     foreach (var d in new List<string>(_dirAttrs.Keys))
                         if (d == path || d.StartsWith(path + "/", StringComparison.Ordinal)) _dirAttrs.Remove(d);
+                    ContentDrop(path);
+                    ContentDropIn(path, true); // a folder renamed or removed
                     Drop(path);
                     foreach (var d in new List<string>(_folders.Keys))
                         if (d.StartsWith(path + "/", StringComparison.Ordinal)) Drop(d);
@@ -467,6 +583,7 @@ namespace Phonestick
                 _generation++; // a listing being read now may still have it
                 _ownAt[dir] = Environment.TickCount;
                 TopChanged(dir);
+                ContentDrop(path);
                 if (_echoTimer == null) _echoTimer = new Timer(_ => EchoTick(), null, 500, 500);
                 Drop(path); // in case it was a folder's own listing
                 if (!_folders.TryGetValue(dir, out var l)) return;

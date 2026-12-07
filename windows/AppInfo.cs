@@ -16,7 +16,7 @@ namespace Phonestick
         /// Version of the phone's file server (phone-server/, embedded in this exe). Raise it with
         /// any change there: the PC then empties the phone's folder and copies the server again.
         /// </summary>
-        public const string PhoneServerVersion = "8";
+        public const string PhoneServerVersion = "9";
         /// <summary>
         /// Set by the test runner (tests/run-emulators.ps1) through PHONESTICK_INSTANCE: a second
         /// Phonestick that runs beside the user's own, with its own tray mutex, adb server and

@@ -7,7 +7,8 @@
 // hidden temporary file next to it, which replaces the real one only once complete.
 //
 // "psftp watch FOLDER" instead reports changes in the folders named on its stdin (see
-// watch.go), so the PC can show new photos at once.
+// watch.go), so the PC can show new photos at once. "psftp fetch FOLDER" reads parts of
+// files the PC asks for, many at once (fetch.go).
 package main
 
 import (
@@ -26,8 +27,12 @@ func main() {
 		watch(os.Args[2], os.Stdin, os.Stdout)
 		return
 	}
+	if len(os.Args) == 3 && os.Args[1] == "fetch" {
+		fetch(os.Args[2], os.Stdin, os.Stdout)
+		return
+	}
 	if len(os.Args) != 2 {
-		log.Fatal("usage: psftp FOLDER | psftp watch FOLDER")
+		log.Fatal("usage: psftp FOLDER | psftp watch FOLDER | psftp fetch FOLDER")
 	}
 	root := os.Args[1]
 	if err := os.Chdir(root); err != nil {

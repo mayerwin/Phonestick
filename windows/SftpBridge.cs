@@ -26,6 +26,7 @@ namespace Phonestick
         private readonly string _serial, _command;
         private readonly SftpFolders _folders = new SftpFolders();
         private readonly FolderWatch _watch;
+        private readonly PhoneFetch _fetch;
         private volatile bool _closed;
 
         /// <summary>The loopback port to give sshfs.</summary>
@@ -40,9 +41,11 @@ namespace Phonestick
 
         /// <param name="command">Runs the file server on the phone.</param>
         /// <param name="watchCommand">Runs its folder watch (see SftpFolders).</param>
+        /// <param name="fetchCommand">Runs its fetch of file parts ahead (see SftpHeads).</param>
         /// <param name="drive">The drive letter, to tell Explorer which folder changed.</param>
-        public SftpBridge(string serial, string command, string watchCommand, string drive)
+        public SftpBridge(string serial, string command, string watchCommand, string fetchCommand, string drive)
         {
+            _fetch = new PhoneFetch(serial, fetchCommand);
             _serial = serial;
             _command = command;
             _folders.Notify = dir =>
@@ -81,7 +84,7 @@ namespace Phonestick
                 {
                     using (c)
                     {
-                        try { new SftpRelay(c.GetStream(), n => Interlocked.Add(ref _bytes, n), _folders).Run(_serial, _command); }
+                        try { new SftpRelay(c.GetStream(), n => Interlocked.Add(ref _bytes, n), _folders, _fetch).Run(_serial, _command); }
                         catch (Exception ex) { Log.Write("sftp relay: " + ex.Message); }
                     }
                 }) { IsBackground = true, Name = "sftp relay" }.Start();
@@ -93,6 +96,7 @@ namespace Phonestick
             _closed = true;
             try { _listener.Stop(); } catch { }
             _watch.Dispose();
+            _fetch.Dispose();
         }
 
         // ------------------------------------------------------------ who connected
@@ -230,8 +234,9 @@ namespace Phonestick
         private long _cached;
         private volatile bool _raw;
 
-        public SftpRelay(Stream client, Action<int> moved, SftpFolders folders)
+        public SftpRelay(Stream client, Action<int> moved, SftpFolders folders, PhoneFetch fetch)
         {
+            _fetch = fetch;
             _client = client;
             _moved = moved;
             _folders = folders;
@@ -249,7 +254,13 @@ namespace Phonestick
                 new Thread(CloseKept) { IsBackground = true, Name = "sftp close kept" }.Start();
                 Down();
             }
-            finally { _ended = true; try { _net.Dispose(); } catch { } }
+            finally
+            {
+                _ended = true;
+                try { _net.Dispose(); } catch { }
+                lock (_outGate) { try { _out?.CompleteAdding(); } catch { } Monitor.PulseAll(_outGate); }
+                lock (_soonGate) try { _soon?.CompleteAdding(); } catch { }
+            }
         }
 
         // ------------------------------------------------------------ sshfs to phone
@@ -274,20 +285,21 @@ namespace Phonestick
                         var p = new byte[4 + plen];
                         Buffer.BlockCopy(buf, pos, p, 0, p.Length);
                         pos += p.Length;
+                        WaitForRoom();
                         FromClient(p);
                     }
                     if (_raw)
                     {
                         // Unexpected framing: relay the rest as it comes, untouched.
                         SendToPhone(buf, pos, len - pos);
-                        while ((n = _client.Read(buf, 0, buf.Length)) > 0) { _moved(n); SendToPhone(buf, 0, n); }
+                        while ((n = _client.Read(buf, 0, buf.Length)) > 0) { _moved(n); WaitForRoom(); SendToPhone(buf, 0, n); }
                         break;
                     }
                     Buffer.BlockCopy(buf, pos, buf, 0, len - pos);
                     len -= pos;
                     if (len == buf.Length) Array.Resize(ref buf, buf.Length * 2); // a packet bigger than the buffer
                 }
-                lock (_toPhone) AdbShell.CloseInput(_net);
+                Queue(null); // the phone's input ends after what is queued
             }
             catch { try { _net.Dispose(); } catch { } }
         }
@@ -336,6 +348,9 @@ namespace Phonestick
                     var handle = Encoding.GetEncoding(28591).GetString(p, 13, hlen);
                     long off = BE64(p, 13 + hlen);
                     int want = BE32(p, 13 + hlen + 8);
+                    string path;
+                    lock (_gate) _readOnly.TryGetValue(handle, out path);
+                    if (FromContent(path, p, off, want)) return; // read before, through any handle (SftpFolders)
                     if (Read(p, handle, off, want)) return; // answered, or waiting for a piece on its way
                 }
                 SendToPhone(p, 0, p.Length);
@@ -565,6 +580,11 @@ namespace Phonestick
                 return;
             }
             if (type == FxpRead && ReadFromHead(h, z, p)) return;
+            if (type == FxpRead && p.Length >= 13)
+            {
+                int hl = BE32(p, 9);
+                if (13 + hl + 12 <= p.Length && FromContent(z.Path, p, BE64(p, 13 + hl), BE32(p, 13 + hl + 8))) return;
+            }
             byte[] send = null;
             string ready = null;
             lock (_gate)
@@ -783,7 +803,6 @@ namespace Phonestick
         private void FromPhone(byte[] buf, int pos, int n)
         {
             if (TraceAll && n >= 9 && buf[pos + 4] != FxpData) Log.Write("phone: type " + buf[pos + 4] + " id " + (uint)BE32(buf, pos + 5));
-            if (HeadReply(buf, pos, n)) return; // the start of a file fetched ahead (SftpHeads)
             if (_folders.FromPhone(buf, pos, n)) return; // a listing page asked for ahead
             byte type = buf[pos + 4];
             if (n >= 9 && type != 2 /* version */)
@@ -958,15 +977,105 @@ namespace Phonestick
 
         private void SendToClient(byte[] b, int off, int n)
         {
+            if (n >= 13 && (b[off + 4] == FxpData || b[off + 4] == FxpStatus)) Answered(b, off, n);
             lock (_toClient) { _client.Write(b, off, n); _client.Flush(); }
         }
 
+        // ------------------------------------------------------------ file content kept across opens
+
+        /// <summary>Reads of sshfs's that the phone is to answer: id, (file, offset, length, generation).</summary>
+        private readonly Dictionary<uint, (string path, long off, int len, int gen)> _readAsked = new Dictionary<uint, (string, long, int, int)>();
+        private readonly object _askLock = new object();
+
+        /// <summary>
+        /// A read answered from what the phone sent before for the same file, through any handle
+        /// (Windows opens a photo many times to show its details and thumbnail). Else noted, so
+        /// that the phone's answer is kept. True if answered.
+        /// </summary>
+        private bool FromContent(string path, byte[] p, long off, int want)
+        {
+            if (path == null) return false;
+            uint id = (uint)BE32(p, 5);
+            var answer = _folders.ContentRead(path, off, want, id);
+            if (answer != null) { SendToClient(answer); return true; }
+            if (off % SftpFolders.Block == 0 && want > 0 && want <= SftpFolders.Block)
+                lock (_askLock) _readAsked[id] = (path, off, want, _folders.Generation);
+            return false;
+        }
+
+        /// <summary>An answer to sshfs: the phone's bytes for a read noted by FromContent are kept.</summary>
+        private void Answered(byte[] b, int off, int n)
+        {
+            uint id = (uint)BE32(b, off + 5);
+            (string path, long at, int len, int gen) ask;
+            lock (_askLock)
+            {
+                if (_readAsked.Count == 0 || !_readAsked.TryGetValue(id, out ask)) return;
+                _readAsked.Remove(id);
+            }
+            if (b[off + 4] != FxpData) return;
+            int dlen = BE32(b, off + 9);
+            if (dlen < 0 || dlen > ask.len || 13 + dlen > n) return;
+            _folders.ContentKeep(ask.path, ask.at, b, off + 13, dlen, ask.gen);
+            var attrs = _folders.FileAttrs(ask.path);
+            if (attrs != null) Learn(ask.path, ask.at, SizeOf(attrs)); // for files of that kind (SftpHeads)
+        }
+
+        /// <summary>
+        /// Queues bytes for the phone; one thread writes them, in order. A sender never waits for
+        /// the phone, whatever lock it holds: the phone reads more only once its answers are read,
+        /// and the thread reading them takes those locks too. Only sshfs's own requests wait
+        /// (WaitForRoom, in Up, holding no lock) while too much is queued, as with a big copy.
+        /// </summary>
         private void SendToPhone(byte[] b, int off, int n)
         {
             if (Trace) Count(b, off, n);
-            if (AppInfo.TestDelayMs > 0) { Delayed(b, off, n); return; }
-            lock (_toPhone) AdbShell.Write(_net, b, off, n);
+            var copy = new byte[n];
+            Buffer.BlockCopy(b, off, copy, 0, n);
+            Queue(copy);
         }
+
+        private void Queue(byte[] data)
+        {
+            lock (_outGate)
+            {
+                if (_out == null)
+                {
+                    _out = new System.Collections.Concurrent.BlockingCollection<(int due, byte[] data)>();
+                    new Thread(Writer) { IsBackground = true, Name = "sftp to phone, writer" }.Start();
+                }
+                if (data != null) _outBytes += data.Length;
+                // Test copies only (PHONESTICK_TEST_DELAY_MS): everything waits that long first, like
+                // a phone whose Wi-Fi dozes. Times then count round trips.
+                if (!_out.IsAddingCompleted) _out.Add((Environment.TickCount + AppInfo.TestDelayMs, data));
+            }
+        }
+
+        private void Writer()
+        {
+            try
+            {
+                foreach (var (due, data) in _out.GetConsumingEnumerable())
+                {
+                    if (AppInfo.TestDelayMs > 0) { int wait = unchecked(due - Environment.TickCount); if (wait > 0) Thread.Sleep(wait); }
+                    if (data == null) { lock (_toPhone) AdbShell.CloseInput(_net); continue; } // sshfs is done
+                    lock (_toPhone) AdbShell.Write(_net, data, 0, data.Length);
+                    lock (_outGate) { _outBytes -= data.Length; Monitor.PulseAll(_outGate); }
+                }
+            }
+            catch { try { _net.Dispose(); } catch { } lock (_outGate) { _outBytes = 0; Monitor.PulseAll(_outGate); } }
+        }
+
+        /// <summary>sshfs's requests wait here while more than MaxQueued bytes are on their way. Holds no lock.</summary>
+        private void WaitForRoom()
+        {
+            lock (_outGate) while (_outBytes > MaxQueued && !_ended) Monitor.Wait(_outGate, 1000);
+        }
+
+        private const long MaxQueued = 4 << 20;
+        private System.Collections.Concurrent.BlockingCollection<(int due, byte[] data)> _out;
+        private readonly object _outGate = new object();
+        private long _outBytes;
 
         /// <summary>
         /// Work that sends to the phone, started by an answer from the phone, runs here, in order,
@@ -991,40 +1100,10 @@ namespace Phonestick
                     }) { IsBackground = true, Name = "sftp to phone, later" }.Start();
                 }
             }
-            _soon.Add(a);
+            lock (_soonGate) if (!_soon.IsAddingCompleted) _soon.Add(a);
         }
         private System.Collections.Concurrent.BlockingCollection<Action> _soon;
         private readonly object _soonGate = new object();
-
-        // Test copies only (PHONESTICK_TEST_DELAY_MS): everything sent to the phone waits that
-        // long first, in order, like a phone whose Wi-Fi dozes. Times then count round trips.
-        private System.Collections.Concurrent.BlockingCollection<(int due, byte[] data)> _delayed;
-        private void Delayed(byte[] b, int off, int n)
-        {
-            lock (_toPhone)
-            {
-                if (_delayed == null)
-                {
-                    _delayed = new System.Collections.Concurrent.BlockingCollection<(int, byte[])>();
-                    new Thread(() =>
-                    {
-                        try
-                        {
-                            foreach (var (due, data) in _delayed.GetConsumingEnumerable())
-                            {
-                                int wait = unchecked(due - Environment.TickCount);
-                                if (wait > 0) Thread.Sleep(wait);
-                                lock (_toPhone) AdbShell.Write(_net, data, 0, data.Length);
-                            }
-                        }
-                        catch { try { _net.Dispose(); } catch { } }
-                    }) { IsBackground = true, Name = "sftp test delay" }.Start();
-                }
-                var copy = new byte[n];
-                Buffer.BlockCopy(b, off, copy, 0, n);
-                _delayed.Add((Environment.TickCount + AppInfo.TestDelayMs, copy));
-            }
-        }
 
         /// <summary>"trace" file in the settings folder: what goes to the phone is counted by kind, logged every 2 s.</summary>
         private static readonly bool Trace = System.IO.File.Exists(System.IO.Path.Combine(Config.Dir, "trace"));

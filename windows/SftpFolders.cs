@@ -279,7 +279,7 @@ namespace Phonestick
         /// <summary>The phone's answer to this read from kept pieces (data, or end of file), else null.</summary>
         public byte[] ContentRead(string rawPath, long off, int want, uint id)
         {
-            if (want <= 0 || want > Block || off < 0 || off % Block != 0) return null;
+            if (want <= 0 || want > 2 * Block || off < 0) return null;
             var path = Norm(rawPath);
             lock (_gate)
             {
@@ -288,9 +288,14 @@ namespace Phonestick
                 if (now == null || !SameBytes(now, c.Attrs)) { ContentDrop(path); return null; }
                 long size = SizeOf(now);
                 if (off >= size) return Status(id, 1);
-                if (!c.Blocks.TryGetValue(off, out var b)) return null;
                 int n = (int)Math.Min(want, size - off);
-                if (b.Length < n) return null;
+                // A kept piece holding all of [off, off + n) (pieces start anywhere: Windows reads
+                // in pages, not in sshfs's 32 KB steps).
+                byte[] b = null;
+                long at = 0;
+                foreach (var kv in c.Blocks)
+                    if (kv.Key <= off && kv.Key + kv.Value.Length >= off + n) { b = kv.Value; at = kv.Key; break; }
+                if (b == null) return null;
                 _contentOrder.Remove(path);
                 _contentOrder.AddLast(path);
                 var p = new byte[13 + n];
@@ -298,7 +303,7 @@ namespace Phonestick
                 p[4] = 103; // data
                 PutBE32(p, 5, (int)id);
                 PutBE32(p, 9, n);
-                Buffer.BlockCopy(b, 0, p, 13, n);
+                Buffer.BlockCopy(b, (int)(off - at), p, 13, n);
                 return p;
             }
         }

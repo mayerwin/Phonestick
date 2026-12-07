@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 
 namespace Phonestick
@@ -20,7 +21,7 @@ namespace Phonestick
     /// </summary>
     internal sealed partial class SftpRelay
     {
-        private const int HeadPieces = 4, HeadsInFlight = 64, HeadBurst = 3, HeadQuietMs = 5000, MaxLearned = 32;
+        private const int HeadPieces = 4, HeadsInFlight = 16, HeadBurst = 3, HeadQuietMs = 5000, MaxLearned = 64, MaxFetchedParts = 24;
 
         private sealed class Head
         {
@@ -34,7 +35,8 @@ namespace Phonestick
 
         private readonly PhoneFetch _fetch;
         private readonly Dictionary<string, Head> _heads = new Dictionary<string, Head>(StringComparer.Ordinal); // on their way
-        private readonly HashSet<string> _headDone = new HashSet<string>(StringComparer.Ordinal);
+        /// <summary>Parts already fetched, by file: a file is fetched again only for parts learned since.</summary>
+        private readonly Dictionary<string, HashSet<long>> _fetched = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
         private readonly Queue<string> _headQueue = new Queue<string>();
         private int _headsActive;
         private string _burstDir;
@@ -42,7 +44,8 @@ namespace Phonestick
         private int _burstAt;
         private string _warming;
         /// <summary>Parts Explorer read from the phone, by extension: offset from the start, or (negative) from the end.</summary>
-        private readonly Dictionary<string, LinkedList<long>> _learned = new Dictionary<string, LinkedList<long>>(StringComparer.OrdinalIgnoreCase);
+        /// Kept per part: the files it was read in. Only parts read in at least two files are fetched for others.
+        private readonly Dictionary<string, Dictionary<long, HashSet<string>>> _learned = new Dictionary<string, Dictionary<long, HashSet<string>>>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// A read on a file Explorer opened for its details only (Lazy): waits for a part of it on
@@ -57,7 +60,8 @@ namespace Phonestick
             lock (_gate)
             {
                 NoteStart(z.Path, off);
-                if (_heads.TryGetValue(z.Path, out var h) && h.Pending.Contains(off)) { h.Waiting.Add((lazy, p)); waiting = true; }
+                // A read of a file whose parts are on their way does not wait for them: they come
+                // with the other parts asked for at the same time, which can take longer than asking.
             }
             return waiting;
         }
@@ -72,10 +76,13 @@ namespace Phonestick
             if (rel == -1) return; // the start, always fetched
             lock (_gate)
             {
-                if (!_learned.TryGetValue(ext, out var l)) _learned[ext] = l = new LinkedList<long>();
-                if (l.Contains(rel)) return;
-                l.AddLast(rel);
-                while (l.Count > MaxLearned) l.RemoveFirst();
+                if (!_learned.TryGetValue(ext, out var l)) _learned[ext] = l = new Dictionary<long, HashSet<string>>();
+                if (!l.TryGetValue(rel, out var files))
+                {
+                    if (l.Count >= MaxLearned) return;
+                    l[rel] = files = new HashSet<string>(StringComparer.Ordinal);
+                }
+                if (files.Count < 8) files.Add(path);
             }
         }
 
@@ -97,8 +104,8 @@ namespace Phonestick
                 _warming = dir;
                 _headQueue.Clear();
                 foreach (var f in _folders.Files(dir))
-                    if (!_heads.ContainsKey(f) && !_headDone.Contains(f) && !_burstFiles.Contains(f)) _headQueue.Enqueue(f);
-                if (first || _headQueue.Count > 0) Log.Write("fetching parts of " + _headQueue.Count + " files ahead in " + dir);
+                    if (!_heads.ContainsKey(f) && !_burstFiles.Contains(f)) _headQueue.Enqueue(f);
+                if (first) Log.Write("fetching parts of " + _headQueue.Count + " files ahead in " + dir);
             }
             PumpHeads();
         }
@@ -121,15 +128,17 @@ namespace Phonestick
                 h.Offsets.Add(0);
                 int dot = path.LastIndexOf('.');
                 if (dot > path.LastIndexOf('/') && _learned.TryGetValue(path.Substring(dot + 1), out var learned))
-                    foreach (var rel in learned)
+                    foreach (var rel in learned.Where(kv => kv.Value.Count >= 2).OrderByDescending(kv => kv.Value.Count)
+                                               .Take(MaxFetchedParts).Select(kv => kv.Key))
                     {
                         long at = rel >= 0 ? rel : h.Size + rel + 1;
-                        at -= at % Piece;
                         if (at >= 0 && at < h.Size && !h.Offsets.Contains(at)) h.Offsets.Add(at);
                     }
                 else for (int k = 1; k < HeadPieces; k++) h.Offsets.Add((long)k * Piece); // nothing learned yet
-                h.Offsets.RemoveAll(o => o >= h.Size);
-                if (h.Offsets.Count == 0) { _headDone.Add(path); continue; }
+                if (!_fetched.TryGetValue(path, out var done)) _fetched[path] = done = new HashSet<long>();
+                h.Offsets.RemoveAll(o => o >= h.Size || done.Contains(o));
+                if (h.Offsets.Count == 0) continue;
+                foreach (var o in h.Offsets) done.Add(o);
                 foreach (var o in h.Offsets) h.Pending.Add(o);
                 _heads[path] = h;
                 _headsActive++;
@@ -159,7 +168,6 @@ namespace Phonestick
         {
             _headsActive--;
             _heads.Remove(h.Path);
-            _headDone.Add(h.Path);
             h.Pending.Clear();
             var w = h.Waiting;
             h.Waiting = new List<(string, byte[])>();

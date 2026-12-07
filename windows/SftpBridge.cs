@@ -310,7 +310,13 @@ namespace Phonestick
             if (TraceAll && p.Length >= 13 && p[4] == FxpRead)
             {
                 int hl = BE32(p, 9);
-                if (13 + hl + 12 <= p.Length) Log.Write("sshfs: read " + Str(p, 9).Replace("\u0001", "~") + " at " + BE64(p, 13 + hl) + " len " + BE32(p, 13 + hl + 8));
+                if (13 + hl + 12 <= p.Length)
+                {
+                    var rh = Str(p, 9);
+                    string rp;
+                    lock (_gate) { if (!_readOnly.TryGetValue(rh, out rp) && _lazy.TryGetValue(rh, out var lz)) rp = lz.Path; }
+                    Log.Write("sshfs: read " + rh.Replace("\u0001", "~") + " id " + (uint)BE32(p, 5) + " at " + BE64(p, 13 + hl) + " len " + BE32(p, 13 + hl + 8) + " " + rp);
+                }
             }
             if (TraceAll && p.Length >= 9 && p[4] != 5 && p[4] != 6)
                 Log.Write("sshfs: type " + p[4] + " id " + (uint)BE32(p, 5) + (p.Length >= 13 ? " " + Str(p, 9, 120).Replace("\u0001", "~") : ""));
@@ -802,7 +808,7 @@ namespace Phonestick
 
         private void FromPhone(byte[] buf, int pos, int n)
         {
-            if (TraceAll && n >= 9 && buf[pos + 4] != FxpData) Log.Write("phone: type " + buf[pos + 4] + " id " + (uint)BE32(buf, pos + 5));
+            if (TraceAll && n >= 9) Log.Write("phone: type " + buf[pos + 4] + " id " + (uint)BE32(buf, pos + 5));
             if (_folders.FromPhone(buf, pos, n)) return; // a listing page asked for ahead
             byte type = buf[pos + 4];
             if (n >= 9 && type != 2 /* version */)
@@ -998,7 +1004,7 @@ namespace Phonestick
             uint id = (uint)BE32(p, 5);
             var answer = _folders.ContentRead(path, off, want, id);
             if (answer != null) { SendToClient(answer); return true; }
-            if (off % SftpFolders.Block == 0 && want > 0 && want <= SftpFolders.Block)
+            if (want > 0 && want <= 2 * SftpFolders.Block)
                 lock (_askLock) _readAsked[id] = (path, off, want, _folders.Generation);
             return false;
         }

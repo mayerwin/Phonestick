@@ -138,6 +138,18 @@ func bootID() string {
 	return id[:8]
 }
 
+// mentions tells whether any journal names this file (as a temporary file or undo log).
+func (j *journal) mentions(path string) bool {
+	names, _ := filepath.Glob(filepath.Join(journalDir, "*.jsonl"))
+	for _, name := range names {
+		b, err := os.ReadFile(name)
+		if err == nil && strings.Contains(string(b), path) {
+			return true
+		}
+	}
+	return false
+}
+
 // running tells whether a psftp process with this id is alive.
 func running(pid int) bool {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")

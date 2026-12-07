@@ -13,7 +13,9 @@ param(
     # with the screen off). With it, speed.ps1's times show how many round trips each step needs.
     [int]$DelayMs = 0,
     # Log every request sshfs makes and every answer (Phonestick.config\phonestick.log of the test copy).
-    [switch]$Trace
+    [switch]$Trace,
+    # Log only questions about paths and the phone's answers to them (barely changes timings).
+    [switch]$TracePaths
 )
 # Runs the whole suite on Android emulators, one at a time, with a test copy of Phonestick
 # beside your own: PHONESTICK_INSTANCE=test gives it its own tray mutex, adb server (port
@@ -97,6 +99,7 @@ foreach ($avd in $Avds) {
         @("PhoneSerial=$sn", "PhoneModel=$name", "Drive=$Drive", "IdleMinutes=0", "FirstRunDone=1", "CheckUpdates=0") |
             Set-Content -Encoding ascii "$copy\Phonestick.config\settings.ini"
         if ($Trace) { New-Item -ItemType File "$copy\Phonestick.config\trace-all" | Out-Null }
+        if ($TracePaths) { New-Item -ItemType File "$copy\Phonestick.config\trace-paths" | Out-Null }
         $env:PHONESTICK_INSTANCE = "test"; $env:PHONESTICK_TEST_DELAY_MS = "$DelayMs"
         $tray = Start-Process "$copy\Phonestick.exe" -ArgumentList "--open" -PassThru
         Remove-Item Env:PHONESTICK_INSTANCE, Env:PHONESTICK_TEST_DELAY_MS

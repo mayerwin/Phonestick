@@ -3,7 +3,7 @@ param([string]$Drive = "P:", [int]$AdbPort = 5038, [string]$Serial = "")
 # Works in Download\phonestick-test on the phone, removed at the end. Cuts the phone side
 # several times: Phonestick must bring the drive back by itself each time.
 . "$PSScriptRoot\lib.ps1"
-Sh "rm -rf '$Root/Download/phonestick-test'" | Out-Null # what a stopped run left
+Clear-TestFolder # what a stopped run left
 $T = "Download/phonestick-test"; $D = "$Drive\Download\phonestick-test"
 New-Item -ItemType Directory -Force $D | Out-Null
 $a = New-RandomBytes 30 1; [IO.File]::WriteAllBytes("$Work\a.bin", $a)
@@ -95,7 +95,11 @@ Check "file as before (server killed outright: undone at the next connect)" ((Ge
 $w = [IO.File]::Open("$D\huge.bin", "Open", "ReadWrite"); $null = $w.Seek(10MB, "Begin"); $w.Write([byte[]](1,2,3), 0, 3); $w.Close()
 $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Get-PhoneMd5 "$T/huge.bin") -eq $bigMd5 -and $sw.ElapsedMilliseconds -lt 15000) { Start-Sleep -Milliseconds 300 }
 Check "a completed edit stays" ((Get-PhoneMd5 "$T/huge.bin") -ne $bigMd5)
-Check "no undo log left" ((Sh "ls /data/local/tmp/phonestick-journal 2>/dev/null | grep -c undo-").Trim() -eq "0")
+# (Windows returns from the close before it reaches the phone, which then drops the undo log.)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while (($undo = (Sh "ls /data/local/tmp/phonestick-journal 2>/dev/null | grep -c undo-").Trim()) -ne "0" -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 300 }
+Check "no undo log left ($undo)" ($undo -eq "0")
+if ($undo -ne "0") { "     " + (Sh "ls -la /data/local/tmp/phonestick-journal; cat /data/local/tmp/phonestick-journal/*.jsonl | tail -5") }
 
 "10. a file open for reading, edited and cut off: put back as it was"
 $before = Get-PhoneMd5 "$T/huge.bin"
@@ -105,6 +109,18 @@ Stop-PhoneServer
 Start-Sleep 2; try { $w.Close() } catch {}; try { $r.Close() } catch {}
 Check "file as before" ((Get-PhoneMd5 "$T/huge.bin") -eq $before)
 Wait-Reconnect
+
+"11. the link stalls (open, but nothing comes): the drive ends and comes back by itself"
+# The phone's file server is frozen (SIGSTOP), like a Wi-Fi link that stops carrying anything.
+$frozen = (Sh "pgrep -f 'psftp $Root' | head -1").Trim()
+Sh "kill -STOP $frozen" | Out-Null
+$job = Start-Job { param($d) try { Get-ChildItem "$d\never-listed-$(Get-Random)" -ErrorAction Stop | Out-Null } catch {} } -ArgumentList $D
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while ((Test-Path "$Drive\") -and $sw.ElapsedMilliseconds -lt 60000) { Start-Sleep -Milliseconds 500 }
+Check "the drive ended" ($sw.ElapsedMilliseconds -lt 60000)
+Sh "kill -CONT $frozen; kill -9 $frozen" | Out-Null
+Check "it came back by itself" (Wait-Drive 90000)
+$null = Wait-Job $job -Timeout 30; Remove-Job $job -Force
 
 Sh "rm -rf '$Root/$T'" | Out-Null
 Remove-Item "$Work\*.bin" -ErrorAction SilentlyContinue

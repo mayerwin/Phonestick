@@ -146,7 +146,7 @@ namespace Phonestick
                             if (age < (kept != null && kept.Watched && Watching() ? DirWatchedMs : DirMs)) { reply(AttrsReply(id, known.attrs)); return true; }
                             _dirAttrs.Remove(path);
                         }
-                        if (name.Length == 0) return Ask(id, path, type);
+                        if (name.Length == 0 || _writing.Contains(path)) return Ask(id, path, type);
                         var l = Fresh(dir);
                         byte[] attrs = null;
                         if (l == null || !l.Attrs.TryGetValue(name, out attrs))
@@ -161,8 +161,10 @@ namespace Phonestick
                                 // (Windows checks a name is free before every copy into a folder.)
                                 // The phone's shared storage ignores case: a name that differs only in
                                 // case is the phone's to answer.
-                                // Not while the phone's reports for this folder are held back (EchoMs).
-                                if (l != null && l.Watched && Watching() && !_ownAt.ContainsKey(dir) && !HasIgnoringCase(l, name)) { reply(Status(id, 2)); return true; }
+                                // Also while the phone's reports for this folder are held back (EchoMs): a
+                                // file Windows then creates is opened "exclusive", which fails, never
+                                // overwrites, if the phone made one of that name meanwhile.
+                                if (l != null && l.Watched && Watching() && !HasIgnoringCase(l, name)) { reply(Status(id, 2)); return true; }
                                 return Ask(id, path, type);
                             }
                         }
@@ -234,6 +236,21 @@ namespace Phonestick
                     _dirAttrs.Remove(k);
         }
 
+        /// <summary>True if a complete listing the phone keeps us told about has no such name (any case).</summary>
+        public bool KnownAbsent(string rawPath)
+        {
+            var path = Norm(rawPath);
+            int slash = path.LastIndexOf('/');
+            var dir = slash < 0 ? "" : path.Substring(0, slash);
+            var name = slash < 0 ? path : path.Substring(slash + 1);
+            lock (_gate)
+            {
+                if (name.Length == 0 || _writing.Contains(path)) return false;
+                var l = Fresh(dir);
+                return l != null && l.Watched && Watching() && !l.Attrs.ContainsKey(name) && !HasIgnoringCase(l, name);
+            }
+        }
+
         /// <summary>A regular file's attributes from a current listing, else null.</summary>
         public byte[] FileAttrs(string rawPath)
         {
@@ -243,6 +260,7 @@ namespace Phonestick
             var name = slash < 0 ? path : path.Substring(slash + 1);
             lock (_gate)
             {
+                if (_writing.Contains(path)) return null;
                 var l = Fresh(dir);
                 if (l == null || !l.Attrs.TryGetValue(name, out var attrs)) return null;
                 uint flags = (uint)BE32(attrs, 0);
@@ -539,6 +557,75 @@ namespace Phonestick
             }
         }
 
+        /// <summary>Files being written from the PC: their entries in kept listings are not used until they are closed.</summary>
+        private readonly HashSet<string> _writing = new HashSet<string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// A file is being written from the PC (created, written, resized): its folder's listing
+        /// stays, so copying many files into a folder does not read it again after each one; the
+        /// file's own entry is not used meanwhile. The phone's reports for the folder are held
+        /// back as for deletes (EchoMs), then the folder is read again once.
+        /// </summary>
+        public void WritingFromPc(IList<string> paths)
+        {
+            lock (_gate)
+            {
+                _generation++;
+                foreach (var raw in paths)
+                {
+                    var path = Norm(raw);
+                    int slash = path.LastIndexOf('/');
+                    var dir = slash < 0 ? "" : path.Substring(0, slash);
+                    _writing.Add(path);
+                    ContentDrop(path);
+                    _dirAttrs.Remove(path);
+                    _ownAt[dir] = Environment.TickCount;
+                    if (_echoTimer == null) _echoTimer = new Timer(_ => EchoTick(), null, 500, 500);
+                }
+            }
+        }
+
+        /// <summary>
+        /// A file written from the PC was closed, with these details: its entry in its folder's
+        /// listing is replaced (or added), so Windows finds it at once.
+        /// </summary>
+        public void WrittenFromPc(string rawPath, byte[] attrs)
+        {
+            var path = Norm(rawPath);
+            int slash = path.LastIndexOf('/');
+            var dir = slash < 0 ? "" : path.Substring(0, slash);
+            var name = slash < 0 ? path : path.Substring(slash + 1);
+            lock (_gate)
+            {
+                _generation++;
+                _writing.Remove(path);
+                ContentDrop(path);
+                _dirAttrs.Remove(path);
+                _ownAt[dir] = Environment.TickCount;
+                if (_echoTimer == null) _echoTimer = new Timer(_ => EchoTick(), null, 500, 500);
+                if (!_folders.TryGetValue(dir, out var l)) return;
+                if (l.Attrs.Remove(name))
+                    for (int i = 0; i < l.Packets.Count; i++) l.Packets[i] = Without(l.Packets[i], name);
+                l.Attrs[name] = attrs;
+                l.Packets.Add(NamePacket(name, attrs));
+            }
+        }
+
+        /// <summary>A NAME reply holding one entry (no long name: sshfs does not use it).</summary>
+        private static byte[] NamePacket(string name, byte[] attrs)
+        {
+            var n = Latin1.GetBytes(name);
+            var p = new byte[4 + 1 + 4 + 4 + 4 + n.Length + 4 + attrs.Length];
+            PutBE32(p, 0, p.Length - 4);
+            p[4] = FxpName;
+            PutBE32(p, 9, 1);
+            PutBE32(p, 13, n.Length);
+            Buffer.BlockCopy(n, 0, p, 17, n.Length);
+            PutBE32(p, 17 + n.Length, 0);
+            Buffer.BlockCopy(attrs, 0, p, 21 + n.Length, attrs.Length);
+            return p;
+        }
+
         /// <summary>Forgets one folder's listing. Under _gate.</summary>
         private void Drop(string dir)
         {
@@ -559,6 +646,9 @@ namespace Phonestick
             {
                 if (_ownAt.TryGetValue(dir, out var at) && unchecked(Environment.TickCount - at) < EchoMs)
                 {
+                    // The listing waits, but not the folder's own details: the change may be the
+                    // folder itself going (deleted on the phone), not only the echo of ours.
+                    _dirAttrs.Remove(dir);
                     _deferred.Add(dir);
                     return;
                 }
@@ -587,7 +677,9 @@ namespace Phonestick
             {
                 _generation++; // a listing being read now may still have it
                 _ownAt[dir] = Environment.TickCount;
-                TopChanged(dir);
+                // The folder's own details stay (only its time changes): Windows asks for them after
+                // every file it deletes, and the phone's report reads the folder again afterwards.
+                _dirAttrs.Remove(path);
                 ContentDrop(path);
                 if (_echoTimer == null) _echoTimer = new Timer(_ => EchoTick(), null, 500, 500);
                 Drop(path); // in case it was a folder's own listing

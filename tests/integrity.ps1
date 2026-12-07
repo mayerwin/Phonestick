@@ -1,7 +1,7 @@
 param([string]$Drive = "P:", [int]$AdbPort = 5038, [string]$Serial = "")
 # Read-path integrity (read-ahead, files kept open, lazy opens, listings) against known bytes.
 . "$PSScriptRoot\lib.ps1"
-Sh "rm -rf '$Root/Download/phonestick-test'" | Out-Null # what a stopped run left
+Clear-TestFolder # what a stopped run left
 $D = "$Drive\Download\phonestick-test"; New-Item -ItemType Directory -Force $D | Out-Null
 $f = "$D\integ.bin"
 $data = New-Object byte[] (40MB); (New-Object Random 11).NextBytes($data); [IO.File]::WriteAllBytes($f, $data)

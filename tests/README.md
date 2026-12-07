@@ -4,7 +4,7 @@ Scripts that check a mounted Phonestick drive behaves like a USB stick, or bette
 
 | Script | What it checks |
 |---|---|
-| `safety.ps1` | Copies and edits, and what happens when the link is cut midway or the phone's server is killed outright: no damaged file, no temporary file left, an edit cut off leaves the file as it was (including files over 256 MB and files also open for reading), the drive comes back by itself. |
+| `safety.ps1` | Copies and edits, and what happens when the link is cut midway, the phone's server is killed outright, or the link stalls: no damaged file, no temporary file left, an edit cut off leaves the file as it was (including files over 256 MB and files also open for reading), the drive comes back by itself. |
 | `integrity.ps1` | Reads (read-ahead, files kept open, quick opens) against known bytes. |
 | `stress.ps1` | A multi-GB copy both ways, thousands of small files, unusual names (accents, emoji, other scripts, long names), deep folders, folders moved and deleted whole. |
 | `speed.ps1` | Times everyday operations: big folder listings, thumbnails, copies, deletes, an Explorer move out of a big folder. Also checks the move loses nothing. |
@@ -34,6 +34,7 @@ tests\run-emulators.ps1 -App D:\Temp\phonestick-test\app
 
 - `-Avds api30,api33,api34,api36` (the default) creates AVDs named `phonestick_apiNN` from the Google APIs x86_64 system images, which must be installed: `sdkmanager "system-images;android-30;google_apis;x86_64"`. Images can sit in another SDK folder (`-SdkRoot`, with `-AvdHome` for the AVDs), for example on a bigger drive.
 - The test copy runs beside your own Phonestick, which keeps working: `PHONESTICK_INSTANCE=test` gives it its own tray mutex, adb server (port 5039), mount name and drive letter (`O:`), and it opens no Explorer window, message box or update check.
+- `-Trace` logs every request and answer in the test copy's `Phonestick.config\phonestick.log`; `-TracePaths` only questions about paths and their answers (barely changes timings); `-DelayMs 130` adds a delay to everything sent to the phone, like a phone whose Wi-Fi dozes.
 - Results: a table at the end, and `%TEMP%\phonestick-tests\emulators.json` with the timings.
 
 Run both before a release.

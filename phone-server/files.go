@@ -293,6 +293,15 @@ func (fs *files) recover() {
 		err := os.Remove(e.temp)
 		return err == nil || os.IsNotExist(err)
 	})
+	// An undo log whose server was killed before it could note it in its journal (a moment
+	// after creating it) is referenced nowhere: removed once old enough that no server can
+	// still be about to note it.
+	logs, _ := filepath.Glob(filepath.Join(journalDir, "undo-*"))
+	for _, l := range logs {
+		if st, err := os.Stat(l); err == nil && time.Since(st.ModTime()) > time.Hour && !fs.jn.mentions(l) {
+			os.Remove(l)
+		}
+	}
 }
 
 // ------------------------------------------------------------ read

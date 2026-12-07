@@ -51,6 +51,13 @@ function Wait-PhoneMd5($rel, $want, [int]$ms = 15000) {
         Start-Sleep -Milliseconds 300
     }
 }
+# Removes the test folder on the phone side, then waits until the drive shows it gone (the
+# phone reports changes within a second or so; a user would not be faster than that).
+function Clear-TestFolder {
+    Sh "rm -rf '$Root/Download/phonestick-test'" | Out-Null
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ((Test-Path "$Drive\Download\phonestick-test") -and $sw.ElapsedMilliseconds -lt 8000) { Start-Sleep -Milliseconds 200 }
+}
 function Get-Md5Bytes($b) { ([BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash($b)) -replace '-','').ToLower() }
 function Get-Md5File($p) { (Get-FileHash -Algorithm MD5 -LiteralPath $p).Hash.ToLower() }
 function Get-TempCount($dir) { (Sh "ls -a '$Root/$dir' | grep -c '^.phonestick-'").Trim() }

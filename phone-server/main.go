@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/pkg/sftp"
@@ -51,13 +52,23 @@ func main() {
 		os.Exit(0)
 	}()
 
+	// Between the PC and the server: aliased handles (alias.go).
+	toSrv := newFeed()
+	fromSrv, srvOut := io.Pipe()
+	proxy := &aliasProxy{toSrv: toSrv, toPC: os.Stdout, outMu: &sync.Mutex{},
+		byAlias: map[string]*aliasState{}, byOpen: map[uint32]string{}}
+	go func() { proxy.up(os.Stdin); toSrv.close() }()
+	downDone := make(chan struct{})
+	go func() { proxy.down(fromSrv); close(downDone) }()
 	stdio := struct {
 		io.Reader
 		io.WriteCloser
-	}{os.Stdin, os.Stdout}
+	}{toSrv, srvOut}
 	server := sftp.NewRequestServer(stdio, sftp.Handlers{FileGet: fs, FilePut: fs, FileCmd: fs, FileList: fs},
 		sftp.WithStartDirectory(root))
 	err := server.Serve()
+	srvOut.Close()
+	<-downDone
 	fs.shutdown()
 	if err != nil && err != io.EOF {
 		log.Fatal(err)

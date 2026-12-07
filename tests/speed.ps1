@@ -2,7 +2,7 @@ param([string]$Drive = "P:", [int]$AdbPort = 5038, [string]$Serial = "", [int]$F
 # Times the everyday operations (writes results.jsonl next to the pass/fail results).
 # Checks only that moves complete and lose nothing; the times are for comparing builds.
 . "$PSScriptRoot\lib.ps1"
-Sh "rm -rf '$Root/Download/phonestick-test'" | Out-Null # what a stopped run left
+Clear-TestFolder # what a stopped run left
 $T = "Download/phonestick-test"; $D = "$Drive\Download\phonestick-test"
 New-Item -ItemType Directory -Force $D | Out-Null
 $times = [ordered]@{}
@@ -27,6 +27,17 @@ $many = "$Work\many"; Remove-Item -Recurse -Force $many -ErrorAction SilentlyCon
 Time "copy 20 photos (200 KB) into the big folder" { Copy-Item "$many\*" "$D\big" }
 Time "big folder listing after that copy" { Get-ChildItem "$D\big" }
 Remove-Item "$D\big\p*.jpg"; Remove-Item -Recurse $many
+# Many small files, as Explorer copies them (one after another): to the phone, back, deleted.
+$few = "$Work\few"; Remove-Item -Recurse -Force $few, "$Work\fewback" -ErrorAction SilentlyContinue; New-Item -ItemType Directory $few | Out-Null
+$r = New-Object Random 9; 1..50 | ForEach-Object { $b = New-Object byte[] (1000 + $r.Next(20000)); $r.NextBytes($b); [IO.File]::WriteAllBytes("$few\f$_.txt", $b) }
+Time "copy 50 small files to the phone" { Copy-Item -Recurse $few "$D\few" }
+Time "copy them back to the PC" { Copy-Item -Recurse "$D\few" "$Work\fewback" }
+$same = 0; Get-ChildItem $few | ForEach-Object { if ((Get-FileHash $_.FullName).Hash -eq (Get-FileHash "$Work\fewback\$($_.Name)").Hash) { $same++ } }
+Check "50 small files identical after the round trip" ($same -eq 50)
+Time "delete them on the phone" { Remove-Item -Recurse "$D\few" }
+Check "deleted on the phone" ((Sh "[ -e '$Root/$T/few' ] && echo yes || echo no").Trim() -eq "no")
+Remove-Item -Recurse $few, "$Work\fewback"
+
 $small = "$D\small"; New-Item -ItemType Directory -Force $small | Out-Null
 $b = New-Object byte[] 300KB; (New-Object Random 1).NextBytes($b)
 Time "write a 300 KB file" { [IO.File]::WriteAllBytes("$small\a.jpg", $b) }

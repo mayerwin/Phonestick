@@ -2,7 +2,7 @@ param([string]$Drive = "P:", [int]$AdbPort = 5038, [string]$Serial = "", [int]$B
 # Harder cases: a multi-GB copy both ways, thousands of small files, names Windows and
 # Android spell differently, deep folders, and a folder moved and deleted whole.
 . "$PSScriptRoot\lib.ps1"
-Sh "rm -rf '$Root/Download/phonestick-test'" | Out-Null # what a stopped run left
+Clear-TestFolder # what a stopped run left
 $T = "Download/phonestick-test"; $D = "$Drive\Download\phonestick-test"
 New-Item -ItemType Directory -Force $D | Out-Null
 

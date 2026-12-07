@@ -21,7 +21,7 @@ namespace Phonestick
     /// </summary>
     internal sealed partial class SftpRelay
     {
-        private const int HeadPieces = 4, HeadsInFlight = 16, HeadBurst = 3, HeadQuietMs = 5000, MaxLearned = 64, MaxFetchedParts = 24;
+        private const int HeadPieces = 4, HeadsInFlight = 16, HeadBurst = 3, HeadQuietMs = 5000, MaxLearned = 64, MaxFetchedParts = 24, WholeFile = 1 << 20;
 
         private sealed class Head
         {
@@ -127,7 +127,8 @@ namespace Phonestick
                 var h = new Head { Path = path, Gen = _folders.Generation, Size = SizeOf(attrs) };
                 h.Offsets.Add(0);
                 int dot = path.LastIndexOf('.');
-                if (dot > path.LastIndexOf('/') && _learned.TryGetValue(path.Substring(dot + 1), out var learned))
+                if (h.Size <= WholeFile) { } // fetched whole (copying a folder of small files, say)
+                else if (dot > path.LastIndexOf('/') && _learned.TryGetValue(path.Substring(dot + 1), out var learned))
                     foreach (var rel in learned.Where(kv => kv.Value.Count >= 2).OrderByDescending(kv => kv.Value.Count)
                                                .Take(MaxFetchedParts).Select(kv => kv.Key))
                     {
@@ -143,7 +144,7 @@ namespace Phonestick
                 _heads[path] = h;
                 _headsActive++;
                 var parts = new List<(long, int)>();
-                foreach (var o in h.Offsets) parts.Add((o, Piece));
+                foreach (var o in h.Offsets) parts.Add((o, h.Size <= WholeFile ? (int)Math.Max(1, h.Size) : Piece));
                 asks.Add((h, parts));
             }
             if (asks.Count > 0)

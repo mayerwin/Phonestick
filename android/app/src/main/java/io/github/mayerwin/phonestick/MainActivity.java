@@ -112,6 +112,7 @@ public class MainActivity extends Activity {
             t.setTextIsSelectable(true);
             c.addView(t);
             root.addView(c);
+            root.addView(pairCard());
             fadeIn();
             return;
         }
@@ -149,6 +150,8 @@ public class MainActivity extends Activity {
                     button(getString(R.string.forget), false, v -> { new Prefs(this).forget(e); render(); })));
         }
         root.addView(nets);
+
+        root.addView(pairCard());
 
         root.addView(label(getString(R.string.security_title)));
         LinearLayout sec = card();
@@ -200,6 +203,18 @@ public class MainActivity extends Activity {
         how.addView(h);
         root.addView(how);
         fadeIn();
+    }
+
+    /** "Your computer": one tap to Android's Wireless debugging page, to pair (again). */
+    private View pairCard() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.addView(label(getString(R.string.computer_title)));
+        LinearLayout c = card();
+        c.addView(row(R.drawable.ic_l_laptop, getString(R.string.pair_row), getString(R.string.pair_help),
+                button(getString(R.string.pair), true, v -> Pairing.openWirelessDebugging(this))));
+        wrap.addView(c);
+        return wrap;
     }
 
     /** Calm entrance: a short fade and a 4dp rise. */

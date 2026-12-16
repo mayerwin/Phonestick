@@ -98,7 +98,7 @@ Quick to set up, nothing to maintain.
 
 1. Settings › About phone: tap **Build number** 7 times.
 2. Developer options: turn on **Disable adb authorization timeout** and **Wireless debugging**, with the phone on the same Wi-Fi as your PC.
-3. On the PC: click the tray icon, then **Set up your phone**. It shows a QR code. On the phone: Wireless debugging › **Pair device with QR code**, and scan it (or **Pair device with pairing code** and type the 6 digits into Phonestick).
+3. On the PC: click the tray icon, then **Set up your phone**. It shows a QR code. On the phone: Wireless debugging › **Pair device with QR code**, and scan it (or **Pair device with pairing code** and type the 6 digits into Phonestick). The camera app can't read this code. To pair again later, the **Pair** button in the phone app opens Wireless debugging directly.
 4. Setup carries on by itself: it installs the phone app, grants its permission, adds its tile at the end of your Quick Settings, locks USB debugging off and opens your phone in Explorer. Done.
 
 No cable needed. (USB works too: turn on USB debugging, plug in and allow the computer.)
@@ -134,7 +134,7 @@ Phonestick adds no new server and no new protocol. It uses Android's own Wireles
 | **Off means off** | With the tile off, Wireless debugging is off and nothing on the phone listens. The PC closes its connection whenever you disconnect. |
 | **Minimal permissions** | `WRITE_SECURE_SETTINGS` (granted once over adb, only to switch debugging), `ACCESS_NETWORK_STATE`, `RECEIVE_BOOT_COMPLETED`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`. No internet, location, accessibility or notification access. |
 | **Private apps stay private** | The drive shows shared storage (DCIM, Download, Documents, media), like a USB cable. A microSD card shows up as a second drive. Other apps' private data stays out of reach. |
-| **Your computer's key** | `%USERPROFILE%\.android\adbkey`. Anyone who copies it can act as your computer, so it is protected like the rest of your Windows account. Setup disables Android's 7-day authorization timeout; revoke it any time in Developer options. |
+| **Your computer's key** | `%USERPROFILE%\.android\adbkey`. Anyone who copies it can act as your computer, so it is protected like the rest of your Windows account. Setup disables Android's 7-day authorization timeout; revoke it any time in Developer options. Phonestick keeps a copy of each key the phone accepted in `%USERPROFILE%\.android\phonestick-keys`, and if another program deletes or replaces `adbkey`, puts the paired key back (the other key is set aside in `phonestick-keys\replaced`, never lost). |
 
 <details>
 <summary><b>⚙️ How it works, in detail</b></summary>

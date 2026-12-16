@@ -145,6 +145,9 @@ namespace Phonestick
             // (started ahead of a connect, or during setup) links to every paired phone it hears
             // of, and the phone shows "Wireless debugging connected" for nothing.
             psi.EnvironmentVariables["ADB_MDNS_AUTO_CONNECT"] = "0";
+            // Keys the phone accepted before: still offered if adbkey gets replaced (see AdbKey).
+            var kept = AdbKey.VendorKeys();
+            if (kept != null) psi.EnvironmentVariables["ADB_VENDOR_KEYS"] = kept;
             var adb = Adb;
             if (adb != null) psi.EnvironmentVariables["ADB"] = adb; // scrcpy uses this adb
         }

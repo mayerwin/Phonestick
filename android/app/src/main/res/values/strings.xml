@@ -47,6 +47,13 @@
     <string name="approved_none">None yet. Switch access on while connected to your home Wi-Fi: that network is remembered.</string>
     <string name="forget">Forget</string>
 
+    <string name="computer_title">Your computer</string>
+    <string name="pair">Pair</string>
+    <string name="pair_row">Pair a computer</string>
+    <string name="pair_help">For the code on your computer (tray icon, gear, Set up a phone). Scan it from Wireless debugging: the camera app cannot.</string>
+    <string name="pair_toast">Tap Pair device with QR code, then scan the code on your computer.</string>
+    <string name="pair_toast_dev">Tap Wireless debugging, then Pair device with QR code.</string>
+
     <string name="security_title">Security</string>
     <string name="usb_lock">Lock USB debugging</string>
     <string name="usb_lock_help">Plugging the phone into any computer or charger gives no access. Only your paired computer connects, over Wi-Fi, while access is on.</string>

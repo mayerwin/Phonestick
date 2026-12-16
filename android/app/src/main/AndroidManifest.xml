@@ -22,6 +22,12 @@
     <!-- A few seconds awake at most, while a re-check waits after a write (see Access). -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- To find the Settings app's own Wireless debugging tile, whose long-press page the
+         Pair button opens (see Pairing). -->
+    <queries>
+        <package android:name="com.android.settings" />
+    </queries>
+
     <application
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"

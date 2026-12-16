@@ -69,8 +69,9 @@ namespace Phonestick
             var wifiTitle = new Label { Text = "Over Wi-Fi, no cable", Font = bold };
             var wifi = new Label
             {
-                Text = "Put the phone on the same Wi-Fi as this PC. In Developer options, open Wireless debugging, " +
-                       "turn it on, tap \"Pair device with QR code\" and scan this code.\r\n\r\n" +
+                Text = "Put the phone on the same Wi-Fi as this PC. Open Wireless debugging (the " + AppInfo.Name +
+                       " app's Pair button, or Developer options), turn it on, tap \"Pair device with QR code\" and scan " +
+                       "this code. The camera app cannot use it.\r\n\r\n" +
                        "Or tap \"Pair device with pairing code\" and type the 6 digits here:",
             };
             _code = new TextBox { MaxLength = 12, Font = Theme.UiFont(13f) };
@@ -401,6 +402,7 @@ namespace Phonestick
             p.Shell("am start -n " + pkg + "/.MainActivity", 15000);
             p.Shell("am broadcast -a " + pkg + ".ARM -n " + pkg + "/.CommandReceiver", 15000);
 
+            AdbKey.Remember();
             Log("\r\nDone." + (overUsb ? " You can unplug the phone." : ""));
             Log("Opening your phone's files now. Next time: click the tray icon, or Open phone files.");
             Log("Tile on: this computer can reach the phone on this Wi-Fi. Tile off: nothing can.");

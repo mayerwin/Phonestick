@@ -85,6 +85,8 @@ namespace Phonestick
             SystemEvents.PowerModeChanged += (s, e) => { if (e.Mode == PowerModes.Suspend) OnSuspend(); };
             // The adb server is only stopped when nothing uses it any more.
             Phone.InUse = () => _busy || _mount.IsMounted || ScreenOpen || SetupForm.Busy;
+            // The phone knows this computer by its adb key: put it back if anything removes or replaces it.
+            if (!AppInfo.IsTest) Task.Run(() => AdbKey.Watch());
 
             if (!_cfg.FirstRunDone)
             {
@@ -545,6 +547,8 @@ namespace Phonestick
         private Phone FindPhone(Action<string> log)
         {
             log(LookingStep);
+            // Before adb starts: it reads the key once, when its server starts.
+            if (AdbKey.Repair() && !ScreenOpen && !_mount.IsMounted && !SetupForm.Busy) Phone.StopServer();
             var p = Phone.FindOnWifi(_cfg.PhoneSerial, 20000, _cfg.LastEndpoint, () => _cancelled);
             if (p == null && Phone.LastFindSawService && !_cancelled && !ScreenOpen && !_mount.IsMounted)
             {
@@ -564,7 +568,7 @@ namespace Phonestick
                 _cfg.Save();
             }
             // Not after a cancel or disconnect: the adb command would start the server again.
-            if (p != null) { var phone = p; Task.Run(() => { Thread.Sleep(1500); if (!_cancelled && Phone.InUse()) phone.HideDebugNotice(); }); }
+            if (p != null) { var phone = p; Task.Run(() => { AdbKey.Remember(); Thread.Sleep(1500); if (!_cancelled && Phone.InUse()) phone.HideDebugNotice(); }); }
             if (p == null)
             {
                 // Tell apart "phone not on this network" from "phone here, but access is off".
@@ -580,8 +584,16 @@ namespace Phonestick
                     catch { }
                 }
                 if (Phone.LastFindSawService)
-                    throw new UserError("Your phone has Wireless debugging on, but did not let this computer in.\n\n" +
-                        "If this computer was removed from the phone's paired devices, set it up again: click the tray icon, the gear, then Set up a phone.");
+                {
+                    var replaced = AdbKey.ReplacedSince();
+                    const string pairAgain = "Pair it again: click the tray icon, the gear, then Set up a phone. On the phone, open " +
+                        AppInfo.Name + " and tap Pair, then Pair device with QR code, and scan the code.";
+                    throw new UserError(replaced != null
+                        ? "Your phone has Wireless debugging on, but no longer knows this computer: its adb key was replaced on " + replaced.Value.ToString("yyyy-MM-dd HH:mm") +
+                          ", by another tool or a cleanup.\n\nThe phone may still list this computer under the same name: that entry is the old key. " + pairAgain
+                        : "Your phone has Wireless debugging on, but did not let this computer in.\n\n" +
+                          "This computer was probably removed from the phone's paired devices, or its adb key changed. " + pairAgain);
+                }
                 throw new UserError(answers
                     ? "Your phone is on this network, but it is not accepting connections.\n\n" +
                       "Pull down Quick Settings and check the " + AppInfo.Name + " tile is on. If it already is, tap it off and on. " +
